@@ -7,7 +7,9 @@ Orijinal sikayet metinlerine veya mevcut kayitlara dokunulmaz.
 import os
 import re
 from pathlib import Path
-from db import db
+from db import db, get_complaints_cache_token
+
+_REGISTRY_SYNC_TOKEN = None
 
 # Yalnizca urun adindan teknik model kodu tahmin edilir. Serbest sikayet
 # metinlerinden bilinmeyen modeller turetilmez (yanlis eslesme riski).
@@ -106,8 +108,12 @@ def _legacy_env_models():
     return [x for x in (normalize_model(t) for t in raw.split(",")) if x]
 
 
-def sync_model_registry():
-    """Her okumada yeni urun kodlarini bulur; mevcut durumu sifirlamaz."""
+def sync_model_registry(force=False):
+    """Her veri degisiminde yeni urun kodlarini bulur; gereksiz tekrar sorgulari onler."""
+    global _REGISTRY_SYNC_TOKEN
+    curr_token = get_complaints_cache_token()
+    if not force and _REGISTRY_SYNC_TOKEN == curr_token:
+        return
     with db() as conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS model_registry (
@@ -138,6 +144,7 @@ def sync_model_registry():
                 (code, "legacy" if code in legacy else "auto"),
             )
         conn.commit()
+    _REGISTRY_SYNC_TOKEN = curr_token
 
 
 def get_model_numbers(include_inactive=False):
@@ -151,6 +158,7 @@ def get_model_numbers(include_inactive=False):
 
 
 def add_model(model):
+    global _REGISTRY_SYNC_TOKEN
     name = normalize_model(model)
     if not name:
         raise ValueError("Model kodu 2-40 karakterlik harf/rakam ve -._/ karakterleri icermelidir.")
@@ -163,10 +171,12 @@ def add_model(model):
             (name,),
         )
         conn.commit()
+    _REGISTRY_SYNC_TOKEN = None
     return not old or not old[0]
 
 
 def set_model_numbers(models):
+    global _REGISTRY_SYNC_TOKEN
     models = list(models)
     requested = list(dict.fromkeys(filter(None, (normalize_model(t) for t in models))))
     invalid = [str(t) for t in models if str(t).strip() and not normalize_model(t)]
@@ -184,10 +194,12 @@ def set_model_numbers(models):
             if model not in requested:
                 conn.execute("UPDATE model_registry SET active=0 WHERE model_code=?", (model,))
         conn.commit()
+    _REGISTRY_SYNC_TOKEN = None
     return requested
 
 
 def remove_model(model, delete_complaints=False):
+    global _REGISTRY_SYNC_TOKEN
     name = normalize_model(model)
     if not name:
         return 0
@@ -204,4 +216,5 @@ def remove_model(model, delete_complaints=False):
             deleted = len(ids)
         conn.execute("UPDATE model_registry SET active=0 WHERE model_code=?", (name,))
         conn.commit()
+    _REGISTRY_SYNC_TOKEN = None
     return deleted

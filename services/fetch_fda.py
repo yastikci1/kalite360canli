@@ -1,7 +1,8 @@
 import requests
 from urllib.parse import quote
 from datetime import datetime
-from db import db, create_complaint
+from db import db, create_complaint, record_last_update
+from utils import _classify_validity_cached
 
 def fetch_dynamic_fda(
     brand_name="",
@@ -149,7 +150,16 @@ def fetch_dynamic_fda(
             created_iso = datetime.now().isoformat(timespec="seconds")
             
         findings_meta = f"Üretici: {mfr_name} | Olay Türü: {ev_type} | Model: {actual_model or '-'}"
-        status = "Kapalı" if mfr_narrative else "İncelemede"
+        auto_val_label = _classify_validity_cached(mfr_narrative, findings_meta, "")
+        if not mfr_narrative or auto_val_label in ("İnceleme Yapılıyor", "Çözüm Belirtilmemiş"):
+            status = "İncelemede"
+            db_validity = "Değerlendirilmedi"
+        elif auto_val_label == "Şikâyet Yanlış":
+            status = "Kapalı"
+            db_validity = "Yersiz / yanlış şikâyet"
+        else:
+            status = "Kapalı"
+            db_validity = "Geçerli şikâyet"
         
         cid = create_complaint(
             customer="FDA MAUDE Bildirimi",
@@ -167,15 +177,25 @@ def fetch_dynamic_fda(
             urgent=urgent
         )
         
+        from nlp_engine import calculate_nlp_priority
+        s_sc, p_rk, auto_pr, p_rs = calculate_nlp_priority(
+            problem_desc, findings_meta, "", urgent, action_plan=mfr_narrative, validity=auto_val_label
+        )
         with db() as conn:
             conn.execute(
                 """UPDATE complaints 
-                   SET created_at=?, updated_at=?, status=?, findings=?, action_plan=? 
+                   SET created_at=?, updated_at=?, status=?, validity=?, findings=?, action_plan=?,
+                       sentiment_score=?, priority_rank=?, priority_reason=?, priority=?
                    WHERE id=?""",
-                (created_iso, created_iso, status, findings_meta, mfr_narrative, cid)
+                (created_iso, created_iso, status, db_validity, findings_meta, mfr_narrative, s_sc, p_rk, p_rs, auto_pr, cid)
             )
             
         existing_orders.add(mdr_no)
         added += 1
-        
+
+    if added > 0:
+        record_last_update(f"FDA MAUDE senkronizasyonu (+{added} yeni kayıt)", channel_key="last_fda_sync_at")
+    elif skipped > 0:
+        record_last_update("FDA MAUDE senkronizasyon kontrolü (güncel)", channel_key="last_fda_sync_at")
+
     return added, skipped

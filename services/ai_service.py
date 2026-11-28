@@ -187,16 +187,24 @@ def _chat(system_prompt: str, user_prompt: str, json_mode: bool = False) -> str:
         raise RuntimeError(f"Yerel model şu anda kullanılamıyor: {exc}") from exc
 
 def ai_status() -> tuple[bool, str]:
+    import socket
+    from urllib.parse import urlparse
     try:
-        req = urllib.request.Request(OLLAMA_URL.rsplit("/api/", 1)[0] + "/api/tags")
-        with urllib.request.urlopen(req, timeout=2) as response:
+        base_u = OLLAMA_URL.rsplit("/api/", 1)[0]
+        parsed = urlparse(base_u)
+        host = "127.0.0.1" if (parsed.hostname in (None, "localhost")) else parsed.hostname
+        port = parsed.port or 11434
+        with socket.create_connection((host, port), timeout=0.12):
+            pass
+        req = urllib.request.Request(f"http://{host}:{port}/api/tags")
+        with urllib.request.urlopen(req, timeout=0.8) as response:
             data = json.loads(response.read().decode("utf-8"))
         names = [m.get("name", "") for m in data.get("models", [])]
         if any(n == MODEL or n.startswith(MODEL + ":") for n in names):
             return True, f"Yerel dil modeli hazır: {MODEL}"
         return False, f"Ollama çalışıyor ancak {MODEL} modeli bulunamadı."
     except Exception:
-        return False, "Yerel dil modeli çalışmıyor; yerleşik mini analiz motoru kullanılabilir."
+        return False, "Yerel dil modeli çalışmıyor; yerleşik analiz motoru ve bulut AI kullanılabilir."
 
 def _capture(patterns, text):
     for pattern in patterns:

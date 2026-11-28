@@ -1,4 +1,4 @@
-from failure_classifier import (classify_failure, annotate_failures, resolve_smart_root_cause, extract_root_cause, FAILURE_GROUPS, ALL_SUBTYPES, SUBTYPE_TO_GROUP, UNKNOWN_SUBTYPE, filter_failures, detect_failure_filter, legacy_failure_group)
+from failure_classifier import (classify_failure, annotate_failures, resolve_smart_root_cause, extract_root_cause, FAILURE_GROUPS, ALL_SUBTYPES, SUBTYPE_TO_GROUP, UNKNOWN_SUBTYPE, filter_failures, detect_failure_filter)
 import json
 import re
 import base64
@@ -698,8 +698,9 @@ def render_quality_engine_tab(user: dict):
     init_quality_engine_tables()
     username = (user or {}).get("username", "misafir")
 
-    df_all = complaints()
-    if df_all.empty:
+    from db import get_complaint_selector_options
+    id_list, _, label_map = get_complaint_selector_options()
+    if not id_list:
         st.info("Sistemde henüz analiz edilecek şikâyet kaydı bulunmuyor.")
         return
 
@@ -708,15 +709,9 @@ def render_quality_engine_tab(user: dict):
         st.session_state["qe_selected_cid"] = int(active_detail_id)
         st.session_state["_qe_synced_id"] = int(active_detail_id)
 
-    id_list = df_all["id"].astype(int).tolist()
     default_cid = st.session_state.get("qe_selected_cid")
     if default_cid not in id_list:
         default_cid = int(active_detail_id) if (active_detail_id and int(active_detail_id) in id_list) else id_list[0]
-
-    label_map = {
-        int(r["id"]): f"{r['complaint_no']} · {str(r['product'])[:22]} ({r['priority']} - {r['status']})"
-        for _, r in df_all.iterrows()
-    }
 
     selected_cid = st.selectbox(
         "📌 İncelenecek Şikâyet Kaydı:",

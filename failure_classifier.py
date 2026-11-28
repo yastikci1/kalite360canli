@@ -6,10 +6,41 @@ are retained. No network, database mutation or model/API dependency is used.
 """
 from dataclasses import dataclass
 from functools import lru_cache
+import hashlib
+from pathlib import Path
+import pickle
 import re
 import unicodedata
 
 CLASSIFIER_VERSION = "2026.10.29-v1"
+_DISK_CACHE_PATH = Path(__file__).resolve().parent / "data" / "classifier_cache.pkl"
+_DISK_CACHE = None
+
+
+def _load_disk_cache():
+    global _DISK_CACHE
+    if _DISK_CACHE is not None:
+        return _DISK_CACHE
+    try:
+        if _DISK_CACHE_PATH.is_file():
+            raw = pickle.loads(_DISK_CACHE_PATH.read_bytes())
+            if isinstance(raw, dict) and raw.get("_ver") == CLASSIFIER_VERSION:
+                _DISK_CACHE = raw
+                return _DISK_CACHE
+    except Exception:
+        pass
+    _DISK_CACHE = {"_ver": CLASSIFIER_VERSION}
+    return _DISK_CACHE
+
+
+def _save_disk_cache():
+    if _DISK_CACHE is None:
+        return
+    try:
+        _DISK_CACHE_PATH.parent.mkdir(exist_ok=True)
+        _DISK_CACHE_PATH.write_bytes(pickle.dumps(_DISK_CACHE, protocol=pickle.HIGHEST_PROTOCOL))
+    except Exception:
+        pass
 UNKNOWN_GROUP = "Sınıflandırılamayan"
 UNKNOWN_SUBTYPE = "Belirli arıza bulgusu yok"
 
@@ -221,6 +252,18 @@ def _classify(description, report, root):
     return FailureClassification(primary.group if primary else UNKNOWN_GROUP, primary.subtype if primary else UNKNOWN_SUBTYPE, findings, cause_statement, cause_status)
 
 
+@lru_cache(maxsize=16384)
+def _classify_record(description, report, root):
+    cache = _load_disk_cache()
+    h_key = hashlib.sha1(f"{description}\x1f{report}\x1f{root}".encode("utf-8", "ignore")).digest()
+    hit = cache.get(h_key)
+    if hit is not None:
+        return hit
+    rec = _classify(description, report, root).to_record()
+    cache[h_key] = rec
+    return rec
+
+
 def classify_failure(row):
     """Classify a dict/Series without changing it; original text before translation."""
     return _classify(
@@ -241,8 +284,30 @@ def resolve_smart_root_cause(row):
 
 def annotate_failures(frame):
     """Return a copy with the same index and taxonomy columns on every screen."""
+    if frame.empty:
+        out = frame.copy()
+        keys = FailureClassification(UNKNOWN_GROUP, UNKNOWN_SUBTYPE, (), "", "").to_record()
+        for key in keys:
+            out[key] = []
+        return out
+    if "_failure_labels" in frame.columns and "Alt Arıza Türü" in frame.columns and "Arıza Grubu" in frame.columns:
+        return frame.copy()
     out = frame.copy()
-    records = [classify_failure(row).to_record() for row in frame.to_dict("records")]
+    cache = _load_disk_cache()
+    before_sz = len(cache)
+    n = len(frame)
+    desc_vals = frame["description"].tolist() if "description" in frame.columns else [None] * n
+    tr_desc_vals = frame["tr_description"].tolist() if "tr_description" in frame.columns else [None] * n
+    plan_vals = frame["action_plan"].tolist() if "action_plan" in frame.columns else [None] * n
+    tr_plan_vals = frame["tr_action_plan"].tolist() if "tr_action_plan" in frame.columns else [None] * n
+    root_vals = frame["root_cause"].tolist() if "root_cause" in frame.columns else [None] * n
+
+    records = [
+        _classify_record(_text(d) or _text(td), _text(p) or _text(tp), _text(r))
+        for d, td, p, tp, r in zip(desc_vals, tr_desc_vals, plan_vals, tr_plan_vals, root_vals)
+    ]
+    if len(cache) > before_sz:
+        _save_disk_cache()
     keys = FailureClassification(UNKNOWN_GROUP, UNKNOWN_SUBTYPE, (), "", "").to_record()
     for key in keys:
         out[key] = [r[key] for r in records]
@@ -282,18 +347,3 @@ def detect_failure_filter(query):
         if re.search(rf"\b(?:{pattern})", q):
             return group
     return ""
-
-
-def legacy_failure_group(subtype):
-    """Preserve existing SLA heuristics while changing the display taxonomy."""
-    group = SUBTYPE_TO_GROUP.get(subtype, UNKNOWN_GROUP)
-    return {
-        "Rulman sistemi": "Rulman / Mekanik Aşınma",
-        "Uç ve kilitleme": "Mekanik Sıkışma / Kilitlenme",
-        "Tüp ve hareket mekanizması": "Mekanik Sıkışma / Kilitlenme",
-        "Mil ve dişli sistemi": "Rulman / Mekanik Aşınma",
-        "Gövde ve yapısal hasar": "Fiziksel Kırılma / Çatlak",
-        "Termal sorunlar": "Aşırı Isınma", "Elektrik ve bağlantı": "Elektriksel Hata / Kaçak",
-        "Fonksiyon ve hareket": "Ani Durma / Çalışmama",
-        "Yüzey ve sızdırmazlık": "Korozyon / Oksitlenme",
-    }.get(group, "Diğer / Tanımlanamayan")

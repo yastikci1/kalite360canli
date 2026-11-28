@@ -1,4 +1,4 @@
-from failure_classifier import (classify_failure, annotate_failures, resolve_smart_root_cause, extract_root_cause, FAILURE_GROUPS, ALL_SUBTYPES, SUBTYPE_TO_GROUP, UNKNOWN_SUBTYPE, filter_failures, detect_failure_filter, legacy_failure_group)
+from failure_classifier import (classify_failure, annotate_failures, resolve_smart_root_cause, extract_root_cause, FAILURE_GROUPS, ALL_SUBTYPES, SUBTYPE_TO_GROUP, UNKNOWN_SUBTYPE, filter_failures, detect_failure_filter)
 import json
 import streamlit as st
 import pandas as pd
@@ -669,6 +669,7 @@ def generate_customer_response_draft(
 - Şirket: {comp_cfg['company_name']}
 - Politika: {comp_cfg['policy_note']}
 - Veritabanında olmayan kök neden veya çözüm bilgilerini KESİNLİKLE uydurma.
+- Şikâyetin ne zaman sonuçlanacağına dair öngörü veya taahhüt verme.
 
 [ŞİKÂYET VERİLERİ]:
 - Şikâyet No: {ctx['complaint_no']}

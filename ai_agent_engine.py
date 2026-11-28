@@ -1,4 +1,4 @@
-from failure_classifier import (classify_failure, annotate_failures, resolve_smart_root_cause, extract_root_cause, FAILURE_GROUPS, ALL_SUBTYPES, SUBTYPE_TO_GROUP, UNKNOWN_SUBTYPE, filter_failures, detect_failure_filter, legacy_failure_group)
+from failure_classifier import (classify_failure, annotate_failures, resolve_smart_root_cause, extract_root_cause, FAILURE_GROUPS, ALL_SUBTYPES, SUBTYPE_TO_GROUP, UNKNOWN_SUBTYPE, filter_failures, detect_failure_filter)
 import re
 import difflib
 import streamlit as st
@@ -14,7 +14,7 @@ from ai_response_drafter import (
     inspect_complaint_context,
     generate_customer_response_draft,
 )
-from utils import get_ollama_status, query_ollama_chat, get_last_ai_error
+from utils import get_ollama_status, query_ollama_chat, get_last_ai_error, _classify_validity_cached
 
 
 def _normalize_tr(text: str) -> str:
@@ -158,6 +158,10 @@ def _extract_nlp_filters(prompt: str, df: pd.DataFrame) -> dict:
     filtered["dt"] = pd.to_datetime(filtered["created_at"], format="mixed", errors="coerce")
     filtered = annotate_failures(filtered)
     filtered["cause_class"] = filtered["Alt Arıza Türü"]
+    plans_l = filtered["action_plan"].fillna("").astype(str).tolist() if "action_plan" in filtered.columns else [""] * len(filtered)
+    fnds_l = filtered["findings"].fillna("").astype(str).tolist() if "findings" in filtered.columns else [""] * len(filtered)
+    mvals_l = filtered["validity"].fillna("").astype(str).tolist() if "validity" in filtered.columns else [""] * len(filtered)
+    filtered["computed_validity"] = [_classify_validity_cached(p, f, mv) for p, f, mv in zip(plans_l, fnds_l, mvals_l)]
 
     active_filters = []
     current_memory = {}
@@ -262,12 +266,12 @@ def _extract_nlp_filters(prompt: str, df: pd.DataFrame) -> dict:
 
     validity_ask_comparison = _fuzzy_has(q, ["geçerlilik dağılımı", "haklı haksız oranı", "doğruluk oranı"])
     if not validity_ask_comparison:
-        if _fuzzy_has(q, ["yersiz", "yanlış şikayet", "asılsız", "haksız"]):
-            filtered = filtered[filtered["validity"] == "Yersiz / yanlış şikâyet"]
-            active_filters.append("Geçerlilik: Yersiz / Yanlış Şikâyet")
-        elif _fuzzy_has(q, ["geçerli şikayet", "haklı şikayet", "doğrulanmış şikayet"]):
-            filtered = filtered[filtered["validity"] == "Geçerli şikâyet"]
-            active_filters.append("Geçerlilik: Geçerli Şikâyet")
+        if _fuzzy_has(q, ["yersiz", "yanlış şikayet", "asılsız", "haksız", "hata yok", "doğrulanmayan"]):
+            filtered = filtered[filtered["computed_validity"] == "Şikâyet Yanlış"]
+            active_filters.append("Doğrulama: Yersiz / Hata Bulunamadı")
+        elif _fuzzy_has(q, ["geçerli şikayet", "haklı şikayet", "doğrulanmış şikayet", "doğrulanan arıza", "doğrulanan şikayet"]):
+            filtered = filtered[filtered["computed_validity"] == "Şikâyet Doğru"]
+            active_filters.append("Doğrulama: Doğrulanan Şikâyet")
 
     # Eğer kullanıcı "pareto analizi nedir" gibi genel bir soru soruyorsa tüm veritabanını koru
     is_conceptual_pareto = "pareto" in q_ascii and any(w in q_ascii for w in ["nedir", "ne demek", "nasil", "analizi"])
@@ -389,7 +393,8 @@ def _build_comprehensive_knowledge_pack(
     cause_breakdown = "\n".join([f"  - {k}: {v} vaka (%{(v/f_total*100):.1f})" for k, v in fdf["cause_class"].value_counts().head(10).items()]) if not fdf.empty else "  - Kayıt yok"
     status_breakdown = ", ".join([f"{k}: {v}" for k, v in fdf["status"].value_counts().items()]) if not fdf.empty else "Yok"
     prio_breakdown = ", ".join([f"{k}: {v}" for k, v in fdf["priority"].value_counts().items()]) if not fdf.empty else "Yok"
-    validity_breakdown = ", ".join([f"{k}: {v}" for k, v in fdf["validity"].fillna("Değerlendirilmedi").value_counts().items()]) if not fdf.empty else "Yok"
+    val_col_ref = "computed_validity" if "computed_validity" in fdf.columns else "validity"
+    validity_breakdown = ", ".join([f"{k}: {v}" for k, v in fdf[val_col_ref].fillna("Değerlendirilmedi").value_counts().items()]) if not fdf.empty else "Yok"
 
     rc_entries = []
     service_eval_entries = []
@@ -487,7 +492,7 @@ Kullanıcı seninle günlük konuşma diliyle, samimi, bazen çok kısa ("pareto
 
 KESİN ÇALIŞMA KURALLARIN:
 1. DOĞRUDAN VE AKILLI YANIT VER: Kullanıcının sorusundaki asıl niyeti anla. Kavramsal veya analitik bir soru sorduğunda hem kavramı açıkla hem de Kalite360 veritabanındaki canlı verilerle (Pareto dağılımı, seçili şikâyet bulguları, ürün/arıza istatistikleri) birleştirerek yanıtla.
-2. %100 GERÇEK VERİ KULLAN: Yanıtındaki tüm sayıları, şikâyet numaralarını (`SK-...`), ürün ve müşteri isimlerini sana verilen `=== KALİTE360 VERİTABANI CANLI VERİ PAKETİ ===` içinden al. Veritabanında olmayan bir sayıyı uydurma.
+2. %100 GERÇEK VERİ KULLAN: Yanıtındaki tüm sayıları, şikâyet numaralarını (`SK-...`), ürün ve müşteri isimlerini sana verilen `=== KALİTE360 VERİTABANI CANLI VERİ PAKETİ ===` içinden al. Veritabanında olmayan bir sayıyı uydurma. Şikâyetin ne zaman sonuçlanacağına dair öngörü verme. Aksiyon terminlerini yalnızca ilgili aksiyon için kullan.
 3. MÜHENDİSLİK ZEKÂSI: Kullanıcı yorum, tavsiye, kök neden, Pareto, DÖF/CAPA, 8D, FMEA veya "nasıl çözeriz" diye sorarsa ISO 9001 ve ISO 13485 standartlarına hâkim deneyimli bir Kalite Mühendisi gibi somut, uygulanabilir çözümler sun.
 4. FORMAT: Yanıtını okunaklı Markdown başlıkları, maddeler ve gerektiğinde özet tablolarla akıcı bir Türkçe ile yaz."""
 

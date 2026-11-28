@@ -2,6 +2,9 @@ import os
 import time
 import json
 import re
+import socket
+from functools import lru_cache
+from urllib.parse import urlparse
 import requests
 import streamlit as st
 from datetime import datetime
@@ -10,6 +13,7 @@ from services.mail_service import send_complaint_email
 
 OLLAMA_BASE_URL = os.getenv("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
 DEFAULT_OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:3b")
+_OLLAMA_PROBE_CACHE = {"ts": 0.0, "available": False, "models": []}
 
 # Anahtarınızda açık olan gerçek birincil model
 DEFAULT_GEMINI_MODEL = "gemini-3-flash-preview"
@@ -198,35 +202,57 @@ def test_gemini_connection(api_key: str, preferred_model: str = DEFAULT_GEMINI_M
     return False, f"Model yanıt vermedi: {LAST_AI_ERROR}", models
 
 
-def get_ollama_status() -> dict:
-    """Ollama servisinin ve Bulut AI (Gemini / Groq / OpenAI) motorunun durumunu kontrol eder."""
-    cfg = _get_saved_ai_config()
+def _probe_ollama_fast(force: bool = False) -> tuple[bool, list[str]]:
+    """Windows localhost IPv6 gecikmesini önleyerek <2ms soket kontrolü ve 60 sn önbellekleme yapar."""
+    now = time.monotonic()
+    if not force and (now - _OLLAMA_PROBE_CACHE["ts"]) < 60.0:
+        return _OLLAMA_PROBE_CACHE["available"], list(_OLLAMA_PROBE_CACHE["models"])
+
     ollama_available = False
     models = []
-    chosen_ollama = None
-
     try:
-        res = requests.get(f"{OLLAMA_BASE_URL}/api/tags", timeout=0.8)
+        parsed = urlparse(OLLAMA_BASE_URL)
+        host = parsed.hostname or "127.0.0.1"
+        if host == "localhost":
+            host = "127.0.0.1"
+        port = parsed.port or 11434
+        with socket.create_connection((host, port), timeout=0.12):
+            pass
+        res = requests.get(f"http://{host}:{port}/api/tags", timeout=0.6)
         if res.status_code == 200:
             data = res.json()
             models = [m.get("name") for m in data.get("models", []) if m.get("name")]
-            if models:
-                ollama_available = True
-                preferred_order = [
-                    "qwen2.5:14b", "qwen2.5:7b", "gemma2:9b", "llama3.1:8b",
-                    "qwen2.5", "gemma2", "llama3", "mistral", "deepseek"
-                ]
-                chosen_ollama = models[0]
-                if cfg.get("ollama_model") and cfg["ollama_model"] in models:
-                    chosen_ollama = cfg["ollama_model"]
-                else:
-                    for pref in preferred_order:
-                        matched = [m for m in models if pref in m.lower()]
-                        if matched:
-                            chosen_ollama = matched[0]
-                            break
+            ollama_available = bool(models)
     except Exception:
-        pass
+        ollama_available = False
+        models = []
+
+    _OLLAMA_PROBE_CACHE["ts"] = now
+    _OLLAMA_PROBE_CACHE["available"] = ollama_available
+    _OLLAMA_PROBE_CACHE["models"] = models
+    return ollama_available, models
+
+
+def get_ollama_status(force_refresh: bool = False) -> dict:
+    """Ollama servisinin ve Bulut AI (Gemini / Groq / OpenAI) motorunun durumunu gecikmesiz kontrol eder."""
+    cfg = _get_saved_ai_config()
+    ollama_available, models = _probe_ollama_fast(force=force_refresh)
+    chosen_ollama = None
+
+    if ollama_available and models:
+        preferred_order = [
+            "qwen2.5:14b", "qwen2.5:7b", "gemma2:9b", "llama3.1:8b",
+            "qwen2.5", "gemma2", "llama3", "mistral", "deepseek"
+        ]
+        chosen_ollama = models[0]
+        if cfg.get("ollama_model") and cfg["ollama_model"] in models:
+            chosen_ollama = cfg["ollama_model"]
+        else:
+            for pref in preferred_order:
+                matched = [m for m in models if pref in m.lower()]
+                if matched:
+                    chosen_ollama = matched[0]
+                    break
 
     has_gemini = bool(cfg.get("gemini_api_key", "").strip())
     has_openai = bool(cfg.get("openai_api_key", "").strip())
@@ -526,39 +552,85 @@ def query_ollama_chat(
     return None
 
 
-def classify_validity(row):
-    sol = str(row.get("action_plan") or row.get("Üretilen Çözüm") or "").lower()
-    findings = str(row.get("findings") or "").lower()
-    full_text = f"{sol} {findings}"
+_BOILERPLATE_SPLIT_RE = re.compile(
+    r"medtronic (?:submits|is submitting)|this report does not constitute|"
+    r"this regulatory report is being submitted|bu rapor.*?(?:kabul|mevzuat)",
+    flags=re.I,
+)
+_NEGATED_SPAN_RE = re.compile(
+    r"\b(?:no|not|without|neither|never|unable to|could not|couldn't|cannot|can't|did not|does not|didn't)\b[^.;!?]{0,65}",
+    flags=re.I,
+)
+_REPORTED_CLAIM_RE = re.compile(
+    r"\b(?:it was reported(?: that)?|customer reported(?: that)?|user reported(?: that)?|reportedly)\b[^.;!?]{0,90}",
+    flags=re.I,
+)
+_UNRETURNED_RE = re.compile(
+    r"device was not returned|not returned for evaluation|no device was returned|"
+    r"no evaluation was performed|evaluation anticipated|under evaluation|"
+    r"under investigation|investigation ongoing|cihaz iade edilmedi|inceleme bekleniyor",
+    flags=re.I,
+)
+_UNCONFIRMED_RE = re.compile(
+    r"report not confirmed|\bnot confirmed\b|could not confirm|unable to confirm|\bunconfirmed\b|"
+    r"could not (?:be )?reproduc\w*|unable to reproduc\w*|\bnot reproduced\b|\bnot duplicated\b|"
+    r"\bno defect\w*\b|\bno fault\w* found\b|\bno failure\w*\b|\bno problem\w*\b|\bno abnormalit\w*\b|"
+    r"within (?:the )?specification\w*|met (?:all )?specification\w*|passed all tests|"
+    r"operated as intended|performed as intended|functioned as intended|"
+    r"hata bulunamadı|hataya rastlanmadı|sorunsuz çalıştı|asılsız",
+    flags=re.I,
+)
+_CONFIRMED_DEFECT_RE = re.compile(
+    r"\b(?:evaluation|investigation|inspection|testing|analysis)\s+(?:determined|confirmed|revealed|showed|identified|found|noted)\b|"
+    r"\bconfirmed\b|\bduplicated\b|\breplaced\b|\brepaired\b|\bworn\b|\bbroken\b|\bdamaged\b|\bdetached\b|"
+    r"overheating detected|device was overheating|leakage test fail\w*|\bcorroded\b|\bstripped\b|"
+    r"\bdemagnetized\b|\bshorted\b|\bdefective\b|\bout of spec\w*|\bout of tolerance\b|"
+    r"doğrulandı|onarılmıştır|arızalı bulundu|tespit edildi",
+    flags=re.I,
+)
 
-    if not sol or "henüz girilmemiş" in sol or sol.strip() in ["-", "çözüm bekleniyor", "teknik servis incelemesi / çözüm bekleniyor"]:
-        return "Çözüm Belirtilmemiş"
 
-    if any(k in full_text for k in [
-        "confirmed", "duplicated", "replaced", "repaired", "worn", "broken", "damaged",
-        "overheating detected", "device was overheating", "bearing",
-        "leakage test failure", "corroded", "stripped", "demagnetized", "error code",
-        "failure", "noted that", "defective", "doğrulandı", "onarılmıştır", "arızalı"
-    ]):
+@lru_cache(maxsize=16384)
+def _classify_validity_cached(sol: str, findings: str, manual_validity: str = "") -> str:
+    mv = (manual_validity or "").strip()
+    if mv == "Geçerli şikâyet":
         return "Şikâyet Doğru"
-
-    if any(k in full_text for k in [
-        "report not confirmed", "not confirmed", "could not confirm", "unconfirmed",
-        "no defect", "no problem", "no failure", "within specification", "passed all tests",
-        "operated as intended", "could not reproduce", "could not able to reproduce",
-        "temperature was measured to be", "tested and the temperature was measured",
-        "hata bulunamadı", "asılsız"
-    ]):
+    if mv == "Yersiz / yanlış şikâyet":
         return "Şikâyet Yanlış"
 
-    if any(k in full_text for k in [
-        "no conclusion can be drawn. no evaluation was performed, as the device was not returned",
-        "evaluation anticipated", "under evaluation", "under investigation", "investigation ongoing",
-        "inceleme bekleniyor"
-    ]):
+    sol_clean = _BOILERPLATE_SPLIT_RE.split(sol or "", maxsplit=1)[0].strip()
+    sol_l = sol_clean.lower()
+    if not sol_l or "henüz girilmemiş" in sol_l or sol_l in ("-", "çözüm bekleniyor", "teknik servis incelemesi / çözüm bekleniyor"):
+        return "Çözüm Belirtilmemiş"
+
+    # Negatif ifadeleri ve müşteri iddiası cümleciklerini ayıklayarak gerçek pozitif bulgu var mı kontrol et
+    scrubbed = _REPORTED_CLAIM_RE.sub(" ", sol_clean)
+    scrubbed = _NEGATED_SPAN_RE.sub(" ", scrubbed)
+
+    has_unreturned = bool(_UNRETURNED_RE.search(sol_clean))
+    has_unconfirmed = bool(_UNCONFIRMED_RE.search(sol_clean))
+    has_positive_defect = bool(_CONFIRMED_DEFECT_RE.search(scrubbed))
+
+    if has_unreturned and not has_positive_defect:
         return "İnceleme Yapılıyor"
 
+    if has_unconfirmed and not has_positive_defect:
+        return "Şikâyet Yanlış"
+
+    if has_positive_defect:
+        return "Şikâyet Doğru"
+
+    if has_unconfirmed:
+        return "Şikâyet Yanlış"
+
     return "İnceleme Yapılıyor"
+
+
+def classify_validity(row):
+    sol = str(row.get("action_plan") or row.get("Üretilen Çözüm") or "")
+    findings = str(row.get("findings") or "")
+    manual_val = str(row.get("validity") or "")
+    return _classify_validity_cached(sol, findings, manual_val)
 
 
 def extract_temperature_from_text(text):
