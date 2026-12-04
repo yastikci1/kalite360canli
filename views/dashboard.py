@@ -141,6 +141,31 @@ def render_section_header(title: str, info_title: str, info_text: str):
     )
 
 
+@st.dialog("Ürün Bazlı Ortalama Öncelik Skoru — Tüm Ürünler", width="large")
+def _open_all_products_priority_dialog(prod_scores_all: pd.DataFrame, target_focus: str = ""):
+    full_df = prod_scores_all.sort_values(by=["Ortalama_Skor", "Vaka_Sayisi"], ascending=[True, True]).reset_index(drop=True)
+    st.caption(f"Toplam **{len(full_df)}** ürün/model, ortalama öncelik skoruna göre listelenmektedir.")
+    chart_h = max(360, len(full_df) * 38)
+    fig_full = go.Figure(go.Bar(
+        x=full_df["Ortalama_Skor"], y=full_df["Ürün Grubu"], orientation="h",
+        customdata=full_df["Vaka_Sayisi"],
+        text=[f"{s:.1f} ({format_int_tr(c)})" for s, c in zip(full_df["Ortalama_Skor"], full_df["Vaka_Sayisi"])],
+        textposition="outside", cliponaxis=False,
+        marker=dict(
+            color=["#1d4ed8" if p == target_focus else "#0284c7" for p in full_df["Ürün Grubu"]],
+            cornerradius=4,
+        ),
+        hovertemplate="Model: <b>%{y}</b><br>Ortalama Öncelik Skoru: <b>%{x:.1f} / 100</b><br>Şikâyet Adedi: <b>%{customdata}</b><extra></extra>",
+    ))
+    fig_full.update_layout(
+        height=chart_h, margin=dict(l=10, r=95, t=10, b=10),
+        plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)",
+        xaxis=dict(title="Ortalama Öncelik Skoru (/ 100)", range=[0, 115], showgrid=True, gridcolor="rgba(148,163,184,0.22)", zeroline=False),
+        yaxis=dict(title="", showgrid=False, automargin=True, tickfont=dict(size=12)),
+    )
+    st.plotly_chart(fig_full, use_container_width=True)
+
+
 def localize_and_align_tab_info():
     components.html("""<script>
     (function(){
@@ -570,6 +595,30 @@ def _inject_dashboard_css():
         .st-key-dash_filter_card_ariza [data-testid="stDateInput"] [data-baseweb="base-input"] {
             background: transparent !important;
             border: 0 !important;
+        }
+
+        /* Grafik Kartı İçi Tam Ekran Butonu */
+        .st-key-btn_prod_prio_fs button {
+            border-radius: 9px !important;
+            min-height: 30px !important;
+            height: 30px !important;
+            padding: 2px 10px !important;
+            background: linear-gradient(180deg, #ffffff 0%, #eff6ff 100%) !important;
+            border: 1px solid #93c5fd !important;
+            color: #1d4ed8 !important;
+            box-shadow: 0 2px 6px rgba(37, 99, 235, 0.08) !important;
+            transition: all 0.15s ease !important;
+        }
+        .st-key-btn_prod_prio_fs button:hover {
+            background: linear-gradient(135deg, #eff6ff 0%, #dbeafe 100%) !important;
+            border-color: #2563eb !important;
+            box-shadow: 0 4px 10px rgba(37, 99, 235, 0.16) !important;
+        }
+        .st-key-btn_prod_prio_fs button p {
+            font-size: 11.5px !important;
+            font-weight: 700 !important;
+            color: #1d4ed8 !important;
+            margin: 0 !important;
         }
 
         /* Şikâyet Detayı ile Birebir Aynı Alt Çizgili Sekme (Tab) Seçici Tasarımı */
@@ -1019,7 +1068,13 @@ def _render_sikayet_tab(df: pd.DataFrame, products: list, min_date: date, max_da
     ky_pct = (kritik_yuksek_cnt / total_complaints * 100.0) if total_complaints else 0.0
     genel_pay_pct = (total_complaints / all_system_total * 100.0) if all_system_total else 0.0
 
-    k1, k2, k3, k4, k5 = st.columns(5)
+    show_ky_kpi = prio_filter in ("Tüm Öncelikler", "Kritik", "Yüksek")
+    if show_ky_kpi:
+        k1, k2, k3, k4, k5 = st.columns(5)
+    else:
+        k1, k2, k4, k5 = st.columns(4)
+        k3 = None
+
     k1.markdown(
         f'<div class="kpi-card accent-indigo">'
         f'<div class="kpi-info-wrap"><span class="kpi-info-icon">i</span>'
@@ -1035,34 +1090,35 @@ def _render_sikayet_tab(df: pd.DataFrame, products: list, min_date: date, max_da
         f'<div class="kpi-tooltip"><strong>Toplam Şikâyet</strong>Müşteri veya klinikler tarafından iletilen toplam başvuru sayısıdır. Sistemdeki tüm kayıtların <b>{format_pct_tr(genel_pay_pct)}</b>\'ini oluşturur.</div></div>'
         f'<div class="kpi-title">Toplam Şikâyet</div>'
         f'<div class="kpi-value text-blue">{format_int_tr(total_complaints)}</div>'
-        f'<div class="kpi-sub">Genel havuzun {format_pct_tr(genel_pay_pct)} payı</div></div>',
+        f'<div class="kpi-sub">Sistemdeki Tüm Şikâyetlere Oranı: {format_pct_tr(genel_pay_pct)}</div></div>',
         unsafe_allow_html=True,
     )
-    k3.markdown(
-        f'<div class="kpi-card accent-red">'
-        f'<div class="kpi-info-wrap"><span class="kpi-info-icon">i</span>'
-        f'<div class="kpi-tooltip"><strong>Kritik ve Yüksek Öncelik</strong>Klinik risk ve aciliyet değerlendirmesine göre Kritik veya Yüksek öncelik sınıfındaki şikâyet sayısı ve ortalama öncelik puanı.</div></div>'
-        f'<div class="kpi-title">Kritik & Yüksek Öncelik</div>'
-        f'<div class="kpi-value text-red">{format_int_tr(kritik_yuksek_cnt)}</div>'
-        f'<div class="kpi-sub text-red">{format_pct_tr(ky_pct)} · Ort. Skor: {avg_prio_score:.1f}/100</div></div>',
-        unsafe_allow_html=True,
-    )
+    if k3 is not None:
+        k3.markdown(
+            f'<div class="kpi-card accent-red">'
+            f'<div class="kpi-info-wrap"><span class="kpi-info-icon">i</span>'
+            f'<div class="kpi-tooltip"><strong>Kritik ve Yüksek Öncelik</strong>Klinik risk ve aciliyet değerlendirmesine göre Kritik veya Yüksek öncelik sınıfındaki şikâyet sayısı ve ortalama öncelik puanı.</div></div>'
+            f'<div class="kpi-title">Kritik & Yüksek Öncelik</div>'
+            f'<div class="kpi-value text-red">{format_int_tr(kritik_yuksek_cnt)}</div>'
+            f'<div class="kpi-sub text-red">{format_pct_tr(ky_pct)} · Ort. Skor: {avg_prio_score:.1f}/100</div></div>',
+            unsafe_allow_html=True,
+        )
     k4.markdown(
         f'<div class="kpi-card accent-orange">'
         f'<div class="kpi-info-wrap"><span class="kpi-info-icon">i</span>'
         f'<div class="kpi-tooltip"><strong>Doğrulanan Şikâyet</strong>Teknik inceleme sonunda ürün kaynaklı arıza olduğu teyit edilen haklı şikâyetler ({format_int_tr(dogru_count)} / {format_int_tr(total_complaints)}).</div></div>'
         f'<div class="kpi-title">Doğrulanan Şikâyet</div>'
         f'<div class="kpi-value text-orange">{format_int_tr(dogru_count)}</div>'
-        f'<div class="kpi-sub text-orange">{format_pct_tr(dogru_pct)} Arıza Onaylı</div></div>',
+        f'<div class="kpi-sub text-orange">Toplam Şikâyete Oranı: {format_pct_tr(dogru_pct)}</div></div>',
         unsafe_allow_html=True,
     )
     k5.markdown(
         f'<div class="kpi-card accent-green">'
         f'<div class="kpi-info-wrap"><span class="kpi-info-icon">i</span>'
-        f'<div class="kpi-tooltip"><strong>Yersiz ve İnceleme Bekleyen</strong>Testlerde ürün kusuru saptanmayan ({format_int_tr(yanlis_count)}) ve incelemesi süren ({format_int_tr(bekleyen_count)}) başvurular.</div></div>'
-        f'<div class="kpi-title">Yersiz / Bekleyen</div>'
+        f'<div class="kpi-tooltip"><strong>Yanlış Bildirim ve İnceleme Bekleyen</strong>Testlerde ürün kusuru saptanmayan ({format_int_tr(yanlis_count)}) ve incelemesi süren ({format_int_tr(bekleyen_count)}) başvurular.</div></div>'
+        f'<div class="kpi-title">YANLIŞ BİLDİRİM / BEKLEYEN </div>'
         f'<div class="kpi-value text-green">{format_int_tr(yanlis_count)} <span style="font-size:15px;color:#94a3b8;">/ {format_int_tr(bekleyen_count)}</span></div>'
-        f'<div class="kpi-sub">{format_pct_tr(yanlis_pct)} Hata Yok · {format_pct_tr(bekleyen_pct)} Bekleyen</div></div>',
+        f'<div class="kpi-sub">{format_pct_tr(yanlis_pct)} Yanlış Bildirim· {format_pct_tr(bekleyen_pct)} Bekleyen</div></div>',
         unsafe_allow_html=True,
     )
 
@@ -1115,7 +1171,7 @@ def _render_sikayet_tab(df: pd.DataFrame, products: list, min_date: date, max_da
             )
             val_order = [
                 ("Şikâyet Doğru", "Doğrulanan Arıza", "#ea580c"),
-                ("Şikâyet Yanlış", "Yersiz / Hata Yok", "#16a34a"),
+                ("Şikâyet Yanlış", "Yanlış Bildirim", "#16a34a"),
                 ("İnceleme Yapılıyor", "Teknik İncelemede", "#0284c7"),
                 ("Çözüm Belirtilmemiş", "Rapor Bekleniyor", "#94a3b8"),
             ]
@@ -1187,28 +1243,36 @@ def _render_sikayet_tab(df: pd.DataFrame, products: list, min_date: date, max_da
             else:
                 st.info("Öncelik verisi bulunamadı.")
 
-    # SATIR 3: Ürün Bazlı Öncelik Skoru & Kategori Dönüşüm Tablosu
+    # SATIR 3: Ürün Bazlı Öncelik Skoru (Normalde İlk 5 + Tam Ekran Penceresi) & Kategori Dönüşüm Tablosu
     r3_c1, r3_c2 = st.columns([1.0, 1.15], gap="medium")
     with r3_c1:
         with st.container(key="dash_chart_s5"):
-            render_section_header(
-                "Ürün Bazlı Ortalama Öncelik Skoru",
-                "Ürün Bazlı Ortalama Öncelik Skoru",
-                "Ürün modellerinin kritiklik düzeyi, aciliyet tonu ve doğrulanan bulgulara göre 100 üzerinden ortalama öncelik puanını karşılaştırır."
-            )
             compare_base = date_scoped_df if not date_scoped_df.empty else filtered
-            prod_scores = compare_base.groupby("Ürün Grubu", as_index=False).agg(
+            prod_scores_all = compare_base.groupby("Ürün Grubu", as_index=False).agg(
                 Ortalama_Skor=("_priority_score", "mean"),
                 Vaka_Sayisi=("id", "count"),
             )
-            prod_scores["Ortalama_Skor"] = prod_scores["Ortalama_Skor"].round(1)
+            prod_scores_all["Ortalama_Skor"] = prod_scores_all["Ortalama_Skor"].round(1)
             target_focus = selected_product if selected_product != "Tüm Ürünler" else ""
-            prod_scores = prod_scores.sort_values(by=["Vaka_Sayisi", "Ortalama_Skor"], ascending=[False, False])
-            if len(prod_scores) > 6:
-                top6 = prod_scores.head(6).copy()
-                if target_focus and target_focus in prod_scores["Ürün Grubu"].values and target_focus not in top6["Ürün Grubu"].values:
-                    top6 = pd.concat([prod_scores[prod_scores["Ürün Grubu"] == target_focus], top6.iloc[:5]], ignore_index=True)
-                prod_scores = top6
+
+            hdr_s5_l, hdr_s5_r = st.columns([3.3, 1.2], gap="small")
+            with hdr_s5_l:
+                render_section_header(
+                    "Ürün Bazlı Ortalama Öncelik Skoru",
+                    "Ürün Bazlı Ortalama Öncelik Skoru",
+                    "Normal görünümde en çok şikâyet alan ilk 5 ürünü karşılaştırır. Tüm ürünleri görmek için sağdaki <b>Tam Ekran</b> butonunu kullanabilirsiniz."
+                )
+            with hdr_s5_r:
+                if not prod_scores_all.empty:
+                    if st.button("⛶ Tam Ekran", key="btn_prod_prio_fs", help="Tüm ürünleri büyük pencerede görüntüle", use_container_width=True):
+                        _open_all_products_priority_dialog(prod_scores_all, target_focus)
+
+            prod_scores = prod_scores_all.sort_values(by=["Vaka_Sayisi", "Ortalama_Skor"], ascending=[False, False])
+            if len(prod_scores) > 5:
+                top5 = prod_scores.head(5).copy()
+                if target_focus and target_focus in prod_scores["Ürün Grubu"].values and target_focus not in top5["Ürün Grubu"].values:
+                    top5 = pd.concat([prod_scores[prod_scores["Ürün Grubu"] == target_focus], top5.iloc[:4]], ignore_index=True)
+                prod_scores = top5
             prod_scores = prod_scores.sort_values(by="Ortalama_Skor", ascending=True).reset_index(drop=True)
             if not prod_scores.empty:
                 fig_prio_bars = go.Figure(go.Bar(

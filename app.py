@@ -28,6 +28,7 @@ def _sync_hot_modules():
         ("views.sikayet_detayi", base_dir / "views" / "sikayet_detayi.py"),
         ("views.veri_aktarimi", base_dir / "views" / "veri_aktarimi.py"),
         ("views.yonetim", base_dir / "views" / "yonetim.py"),
+        ("views.kullanim_kilavuzu", base_dir / "views" / "kullanim_kilavuzu.py"),
     ]
     mtimes = getattr(sys, "_kalite360_mod_mtimes", None)
     first_sync = mtimes is None
@@ -81,7 +82,8 @@ MENU_ICONS = {
     "Dashboard": "Dashboard",
     "Şikâyet Listesi": "Şikâyet Listesi",
     "Veri Aktarımı": "Veri Aktarımı",
-    "Yönetim": "Yönetim"
+    "Yönetim": "Yönetim",
+    "Kullanım Kılavuzu": "Kullanım Kılavuzu",
 }
 
 VALID_PAGES = list(MENU_ICONS.keys()) + ["Şikâyet Detayı"]
@@ -981,7 +983,7 @@ if st.sidebar.button("Çıkış yap", key="btn_logout_sidebar", use_container_wi
     st.session_state.user = None
     st.rerun()
 
-if page not in ("Şikâyet Detayı", "Dashboard", "Şikâyet Listesi", "Veri Aktarımı", "Yönetim"):
+if page not in ("Şikâyet Detayı", "Dashboard", "Şikâyet Listesi", "Veri Aktarımı", "Yönetim", "Kullanım Kılavuzu"):
     st.title(page)
 
 # --- ROUTER (YÖNLENDİRİCİ) ---
@@ -1000,6 +1002,9 @@ elif page == "Veri Aktarımı":
 elif page == "Yönetim":
     import views.yonetim as v_yonetim
     v_yonetim.render()
+elif page == "Kullanım Kılavuzu":
+    import views.kullanim_kilavuzu as v_kullanim_kilavuzu
+    v_kullanim_kilavuzu.render()
 
 # SOHBET ASİSTANI BİLEŞENİ
 import ai_chat_widget
