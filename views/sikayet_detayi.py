@@ -17,7 +17,15 @@ from db import (
     STATUSES, VALIDITIES, ACTION_TYPES, WORKFLOW_DEPARTMENTS,
 )
 from utils import mark_email_complaint_viewed, email_complaint_states, analyze_with_llm_json, classify_validity, _classify_validity_cached
-from nlp_engine import get_semantic_cosine_scores, has_affirmative_match, _NO_PATIENT_HARM_RE, _CLINICAL_RULES, _TECHNICAL_RULES
+from nlp_engine import (
+    get_semantic_cosine_scores,
+    has_affirmative_match,
+    _NO_PATIENT_HARM_RE,
+    _CLINICAL_RULES,
+    _TECHNICAL_RULES,
+    describe_nlp_score,
+    format_nlp_score,
+)
 from services.ai_service import translate_and_cache_complaint
 from services.mail_service import load_local_env
 
@@ -37,6 +45,18 @@ def _get_annotated_pool_cached(token, saved_models_tuple):
     all_data["Hata_Nedeni"] = all_data["Alt Arıza Türü"]
     all_data["Şikâyet Doğruluğu"] = [_classify_validity_cached(pl, fn, mv) for pl, fn, mv in zip(plans, fnds, mvals)]
     return all_data
+
+
+def _load_similarity_pools(cid: int, curr_model: str, curr_cause: str, saved_models: list):
+    all_data = _get_annotated_pool_cached(get_complaints_cache_token(), tuple(saved_models))
+    exact_match_df = same_model_df = same_cause_df = past_data = pd.DataFrame()
+    if not all_data.empty:
+        past_data = all_data[all_data["id"] != int(cid)]
+        if not past_data.empty:
+            same_model_df = past_data[past_data["Model_Kodu"] == curr_model]
+            same_cause_df = past_data[past_data["Hata_Nedeni"] == curr_cause]
+            exact_match_df = past_data[(past_data["Model_Kodu"] == curr_model) & (past_data["Hata_Nedeni"] == curr_cause)]
+    return past_data, same_model_df, same_cause_df, exact_match_df
 
 
 def get_saved_models():
@@ -172,19 +192,16 @@ def compute_similarity_scores(pool_df: pd.DataFrame, target_row: dict, curr_mode
     scores = []
     for row_id, m, g, c, ex, pr, vl, ds, pl in zip(cids, models, groups, causes, extras, prios, vals, descs, plans):
         s = 0.0
-        # 1. Model uyumu (30 puan)
         if m == curr_model:
             s += 30.0
         elif curr_family and m.startswith(curr_family):
             s += 12.0
 
-        # 2. Arıza taksonomisi uyumu (30 puan: alt arıza 30, aynı ana grup 16)
         if c == curr_cause and curr_cause != UNKNOWN_SUBTYPE:
             s += 30.0
         elif g == curr_group and curr_group != "Sınıflandırılamayan":
             s += 16.0
 
-        # 3. İkincil bulgular ve hasarlı bileşen kesişimi (10 puan)
         ex_set = {x.strip().lower() for x in ex.split(";") if x.strip() and x.strip() != "Yok"}
         if target_extra_set and ex_set:
             j_ex = len(target_extra_set & ex_set) / max(1, len(target_extra_set | ex_set))
@@ -196,10 +213,8 @@ def compute_similarity_scores(pool_df: pd.DataFrame, target_row: dict, curr_mode
         if target_part != "Belirtilmemiş / Genel" and cand_part == target_part:
             s += 4.0
 
-        # 4. Çift dilli TF-IDF Kosinüs Anlamsal Benzerliği (24 puan)
         cos_sim = sem_scores.get(row_id)
         if cos_sim is not None:
-            # sublinear TF-IDF kosinüs değerini (tipik 0.10..0.75) 0..24 bandına ölçekle
             s += min(24.0, (cos_sim ** 0.72) * 28.0)
         elif target_tokens:
             cand_tokens = _tokenize_tech_keywords(f"{ds} {pl}")
@@ -207,7 +222,6 @@ def compute_similarity_scores(pool_df: pd.DataFrame, target_row: dict, curr_mode
                 j_txt = len(target_tokens & cand_tokens) / max(1, len(target_tokens | cand_tokens))
                 s += min(24.0, j_txt * 42.0)
 
-        # 5. Öncelik ve doğrulama profili uyumu (6 puan)
         if pr == auto_prio:
             s += 3.0
         if vl == curr_validity:
@@ -258,8 +272,9 @@ def sync_complaint_priority(d: dict, preserve_priority: bool = False):
     return s_score, p_rank, final_prio, p_reason
 
 
-def build_fr66_pdf(form_data: dict) -> bytes:
-    """FR-66R(06)-TR Müşteri Geri Bildirim Formu'nu kurumsal, okunaklı ve HTML hatasız PDF olarak üretir."""
+@st.cache_data(ttl=300, show_spinner=False)
+def _build_fr66_pdf_cached(payload_items: tuple) -> bytes:
+    form_data = dict(payload_items)
     try: import reportlab
     except ImportError: subprocess.check_call([sys.executable, "-m", "pip", "install", "reportlab"])
     from reportlab.lib.pagesizes import A4
@@ -443,6 +458,13 @@ def build_fr66_pdf(form_data: dict) -> bytes:
     doc.build(elements)
     return buf.getvalue()
 
+
+def build_fr66_pdf(form_data: dict) -> bytes:
+    """FR-66R(06)-TR Müşteri Geri Bildirim Formu'nu önbellekli PDF olarak üretir."""
+    payload_items = tuple(sorted((str(k), str(v if v is not None else "")) for k, v in form_data.items()))
+    return _build_fr66_pdf_cached(payload_items)
+
+
 _SD_BACK_URI = "data:image/svg+xml;base64," + base64.b64encode(
     b"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#1d4ed8' stroke-width='2.3' stroke-linecap='round' stroke-linejoin='round'><path d='M19 12H5'/><path d='m12 19-7-7 7-7'/></svg>"
 ).decode("ascii")
@@ -461,6 +483,7 @@ DETAIL_CSS = ("""
     color: #0b356b !important;
 }
 .block-container:has(.k360-detail-marker) { padding-top: 1.15rem !important; padding-bottom: 2.5rem !important; }
+.block-container:has(.k360-detail-marker) [data-testid="stHeaderActionElements"] { display: none !important; }
 [data-testid="stAppViewContainer"]:has(.k360-detail-marker) {
     background:
         radial-gradient(ellipse 68% 48% at 88% 4%, rgba(203, 224, 252, 0.48) 0%, rgba(230, 241, 254, 0.18) 52%, transparent 78%),
@@ -505,7 +528,7 @@ DETAIL_CSS = ("""
     border-radius: 16px !important;
 }
 
-/* Alt Sekme Başlık Satırı ve Yalnızca Üzerine Gelince Açılan (i) Rehber İkonu */
+/* Alt Sekme Başlık Satırı ve Hover (i) Rehber İkonu */
 .k360-sec-hdr-row {
     display: flex; align-items: center; gap: 8px; margin-bottom: 12px; flex-wrap: wrap;
 }
@@ -538,78 +561,47 @@ DETAIL_CSS = ("""
 }
 .k360-hover-info:hover .k360-hover-tip { visibility: visible; opacity: 1; }
 
-/* Üst Aksiyon Çubuğu: Geri Dön, Durum/Sorumlu Rozetleri ve Bu Kaydı Sil Butonu */
+/* Üst Aksiyon Çubuğu */
 .st-key-sd_back_btn_wrap button {
-    border-radius: 12px !important;
-    min-height: 42px !important;
+    border-radius: 12px !important; min-height: 42px !important;
     background: linear-gradient(180deg, #ffffff 0%, #eff6ff 100%) !important;
-    border: 1.5px solid #93c5fd !important;
-    color: #1d4ed8 !important;
+    border: 1.5px solid #93c5fd !important; color: #1d4ed8 !important;
     box-shadow: 0 3px 10px rgba(37, 99, 235, 0.08) !important;
     transition: all 0.16s ease !important;
 }
 .st-key-sd_back_btn_wrap button:hover {
     background: linear-gradient(135deg, #eff6ff 0%, #dbeafe 100%) !important;
-    border-color: #3b82f6 !important;
-    transform: translateX(-2px) !important;
+    border-color: #3b82f6 !important; transform: translateX(-2px) !important;
     box-shadow: 0 6px 16px rgba(37, 99, 235, 0.16) !important;
 }
 .st-key-sd_back_btn_wrap button p {
-    color: #1d4ed8 !important;
-    font-weight: 750 !important;
-    font-size: 13.5px !important;
-    display: inline-flex !important;
-    align-items: center !important;
-    gap: 8px !important;
-    margin: 0 !important;
+    color: #1d4ed8 !important; font-weight: 750 !important; font-size: 13.5px !important;
+    display: inline-flex !important; align-items: center !important; gap: 8px !important; margin: 0 !important;
 }
 .st-key-sd_back_btn_wrap button p::before {
-    content: "";
-    display: inline-block;
-    width: 16px;
-    height: 16px;
-    background-image: url("__SD_BACK_URI__");
-    background-size: contain;
-    background-repeat: no-repeat;
-    background-position: center;
+    content: ""; display: inline-block; width: 16px; height: 16px;
+    background-image: url("__SD_BACK_URI__"); background-size: contain; background-repeat: no-repeat; background-position: center;
 }
 
 .st-key-sd_prev_btn_wrap button {
-    border-radius: 12px !important;
-    min-height: 42px !important;
+    border-radius: 12px !important; min-height: 42px !important;
     background: linear-gradient(180deg, #ffffff 0%, #eef2ff 100%) !important;
-    border: 1.5px solid #a5b4fc !important;
-    color: #4338ca !important;
+    border: 1.5px solid #a5b4fc !important; color: #4338ca !important;
     box-shadow: 0 3px 10px rgba(67, 56, 202, 0.08) !important;
     transition: all 0.16s ease !important;
 }
-.st-key-sd_prev_btn_wrap button:hover {
-    background: #e0e7ff !important;
-    border-color: #6366f1 !important;
-}
+.st-key-sd_prev_btn_wrap button:hover { background: #e0e7ff !important; border-color: #6366f1 !important; }
 .st-key-sd_prev_btn_wrap button p {
-    color: #4338ca !important;
-    font-weight: 750 !important;
-    font-size: 13px !important;
-    display: inline-flex !important;
-    align-items: center !important;
-    gap: 7px !important;
-    margin: 0 !important;
+    color: #4338ca !important; font-weight: 750 !important; font-size: 13px !important;
+    display: inline-flex !important; align-items: center !important; gap: 7px !important; margin: 0 !important;
 }
 .st-key-sd_prev_btn_wrap button p::before {
-    content: "";
-    display: inline-block;
-    width: 15px;
-    height: 15px;
-    background-image: url("__SD_PREV_URI__");
-    background-size: contain;
-    background-repeat: no-repeat;
-    background-position: center;
+    content: ""; display: inline-block; width: 15px; height: 15px;
+    background-image: url("__SD_PREV_URI__"); background-size: contain; background-repeat: no-repeat; background-position: center;
 }
 
 .st-key-sd_del_btn_wrap [data-testid="stPopover"] > div > button {
-    border-radius: 12px !important;
-    min-height: 42px !important;
+    border-radius: 12px !important; min-height: 42px !important;
     border: 1.5px solid #f87171 !important;
     background: linear-gradient(180deg, #fffafa 0%, #fef2f2 100%) !important;
     color: #dc2626 !important;
@@ -617,62 +609,83 @@ DETAIL_CSS = ("""
     transition: all 0.16s ease !important;
 }
 .st-key-sd_del_btn_wrap [data-testid="stPopover"] > div > button:hover {
-    background: #fee2e2 !important;
-    border-color: #dc2626 !important;
-    box-shadow: 0 6px 16px rgba(220, 38, 38, 0.16) !important;
-    transform: translateY(-1px) !important;
+    background: #fee2e2 !important; border-color: #dc2626 !important;
+    box-shadow: 0 6px 16px rgba(220, 38, 38, 0.16) !important; transform: translateY(-1px) !important;
 }
 .st-key-sd_del_btn_wrap [data-testid="stPopover"] > div > button p {
-    color: #dc2626 !important;
-    font-weight: 750 !important;
-    font-size: 13.5px !important;
-    display: inline-flex !important;
-    align-items: center !important;
-    gap: 7px !important;
-    margin: 0 !important;
+    color: #dc2626 !important; font-weight: 750 !important; font-size: 13.5px !important;
+    display: inline-flex !important; align-items: center !important; gap: 7px !important; margin: 0 !important;
 }
 .st-key-sd_del_btn_wrap [data-testid="stPopover"] > div > button p::before {
-    content: "";
-    display: inline-block;
-    width: 16px;
-    height: 16px;
-    background-image: url("__SD_TRASH_URI__");
-    background-size: contain;
-    background-repeat: no-repeat;
-    background-position: center;
+    content: ""; display: inline-block; width: 16px; height: 16px;
+    background-image: url("__SD_TRASH_URI__"); background-size: contain; background-repeat: no-repeat; background-position: center;
 }
 
 .k360-detail-marker { display: none; }
 .k360-eyebrow { color: #64748b; font-size: .72rem; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; margin-bottom: .55rem; }
 
-/* Üst Sekme (Tab) Barı — İkonlu ve Sağda Kayıt Rozetli Tasarım */
-.block-container:has(.k360-detail-marker) [data-baseweb="tab-list"] {
-    gap: 15px !important;
+/* Hızlı (Lazy) Üst 7'li Sekme Barı — Sadece Aktif Sekme Çalışır */
+.st-key-k360_sd_tab_bar {
     background: linear-gradient(90deg, #f8fbff 0%, #eef5fd 68%, #e1effc 100%) !important;
     border: 1px solid #dbe7f5 !important;
     border-radius: 14px !important;
-    padding: 4px 18px 0 18px !important;
+    padding: 4px 12px 0 12px !important;
     margin-bottom: 16px !important;
     box-shadow: 0 3px 12px rgba(15, 38, 74, 0.04) !important;
+    box-sizing: border-box !important;
+    overflow-x: auto !important;
+    overflow-y: hidden !important;
 }
-.block-container:has(.k360-detail-marker) [data-baseweb="tab"] {
-    padding: 11px 4px 12px 4px !important;
+.st-key-k360_sd_tab_bar [data-testid="stHorizontalBlock"] {
+    flex-wrap: nowrap !important;
+    align-items: center !important;
+    gap: 6px !important;
+}
+.st-key-k360_sd_tab_bar [data-testid="stColumn"],
+.st-key-k360_sd_tab_bar [data-testid="column"] {
+    min-width: fit-content !important;
+}
+.st-key-k360_sd_tab_bar button[kind="secondary"],
+.st-key-k360_sd_tab_bar button[kind="primary"] {
     background: transparent !important;
+    border: none !important;
+    border-bottom: 3px solid transparent !important;
+    border-radius: 0 !important;
+    padding: 9px 6px 10px 6px !important;
+    min-height: 0 !important;
+    box-shadow: none !important;
     white-space: nowrap !important;
-    font-size: 0.87rem !important;
+    transition: color 0.15s ease, border-color 0.15s ease !important;
+}
+.st-key-k360_sd_tab_bar button[kind="secondary"] p {
+    font-size: 0.84rem !important;
     font-weight: 600 !important;
     color: #475569 !important;
+    margin: 0 !important;
 }
-.block-container:has(.k360-detail-marker) [data-baseweb="tab"][aria-selected="true"],
-.block-container:has(.k360-detail-marker) [role="tab"][aria-selected="true"] {
+.st-key-k360_sd_tab_bar button[kind="secondary"]:hover {
+    background: transparent !important;
+    border-color: transparent !important;
+}
+.st-key-k360_sd_tab_bar button[kind="secondary"]:hover p {
     color: #155eef !important;
-    font-weight: 700 !important;
 }
-.block-container:has(.k360-detail-marker) [data-baseweb="tab-highlight"],
-.block-container:has(.k360-detail-marker) .react-aria-SelectionIndicator {
-    background: #155eef !important;
-    height: 3px !important;
-    border-radius: 3px 3px 0 0 !important;
+.st-key-k360_sd_tab_bar button[kind="primary"],
+.st-key-k360_sd_tab_bar button[kind="primary"]:hover {
+    background: transparent !important;
+    border: none !important;
+    border-bottom: 3px solid #155eef !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+}
+.st-key-k360_sd_tab_bar button[kind="primary"] p {
+    font-size: 0.84rem !important;
+    font-weight: 750 !important;
+    color: #155eef !important;
+    margin: 0 !important;
+}
+.k360-sd-tab-badge-cell {
+    display: flex; align-items: center; justify-content: flex-end; padding-bottom: 4px;
 }
 
 /* Sağ Üst SK-No ve Durum Rozetleri */
@@ -684,26 +697,15 @@ DETAIL_CSS = ("""
     padding: 7px 13px; border-radius: 11px; font-size: 12.5px; font-weight: 650; line-height: 1.2;
     box-shadow: 0 2px 8px rgba(15, 38, 74, 0.045);
 }
-.k360-meta-pill.closed {
-    background: #ecfdf5; border: 1px solid #a7f3d0; color: #065f46;
-}
-.k360-meta-pill.open {
-    background: #eff6ff; border: 1px solid #bfdbfe; color: #1e40af;
-}
-.k360-meta-pill.owner {
-    background: #ffffff; border: 1px solid #cfe0f5; color: #1e3a5f;
-}
+.k360-meta-pill.closed { background: #ecfdf5; border: 1px solid #a7f3d0; color: #065f46; }
+.k360-meta-pill.open { background: #eff6ff; border: 1px solid #bfdbfe; color: #1e40af; }
+.k360-meta-pill.owner { background: #ffffff; border: 1px solid #cfe0f5; color: #1e3a5f; }
 .k360-meta-pill strong { font-weight: 800; }
-.k360-tab-right-badge {
-    display: flex; align-items: center; justify-content: flex-end;
-    height: 46px; margin-bottom: -46px; padding-right: 14px;
-    position: relative; z-index: 25; pointer-events: none;
-}
 .k360-sk-pill {
     display: inline-flex; align-items: center; gap: 7px;
     background: #ffffff; border: 1px solid #cfe0f5; border-radius: 999px;
-    padding: 5px 13px; font-size: 12px; font-weight: 750; color: #1e3a5f;
-    box-shadow: 0 2px 6px rgba(15, 38, 74, 0.06);
+    padding: 5px 12px; font-size: 11.8px; font-weight: 750; color: #1e3a5f;
+    box-shadow: 0 2px 6px rgba(15, 38, 74, 0.06); white-space: nowrap;
 }
 .k360-sk-dot { width: 8px; height: 8px; border-radius: 50%; background: #10b981; display: inline-block; }
 .k360-sk-dot.open { background: #3b82f6; }
@@ -713,7 +715,7 @@ DETAIL_CSS = ("""
     .replace("__SD_TRASH_URI__", _SD_TRASH_URI)
 ) + """
 
-/* Yeni Nesil Kurumsal Detay Kartları (Görsel 1 Birebir Entegrasyon) */
+/* Kurumsal Detay Kartları */
 .k360-v2-grid-top {
     display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.06fr);
     gap: 18px; align-items: stretch; margin-bottom: 18px;
@@ -727,7 +729,7 @@ DETAIL_CSS = ("""
     border: 1px solid #dfe9f5;
     border-radius: 18px;
     box-shadow: 0 8px 26px rgba(15, 38, 74, 0.06);
-    overflow: hidden;
+    overflow: visible;
     display: flex; flex-direction: column;
     position: relative;
 }
@@ -737,10 +739,7 @@ DETAIL_CSS = ("""
 }
 
 /* Kart 1: Ürün ve Kayıt Bilgileri */
-.k360-pcard-hdr {
-    display: flex; align-items: center; gap: 13px;
-    padding: 20px 22px 14px 22px;
-}
+.k360-pcard-hdr { display: flex; align-items: center; gap: 13px; padding: 20px 22px 14px 22px; }
 .k360-navy-circle {
     width: 44px; height: 44px; border-radius: 50%;
     background: linear-gradient(135deg, #0b356b 0%, #16519f 100%);
@@ -768,9 +767,10 @@ DETAIL_CSS = ("""
 /* Kart 2: Olay ve Öncelik Değerlendirmesi */
 .k360-ecard-banner {
     background: linear-gradient(135deg, #092c5e 0%, #124891 58%, #1d62bd 100%);
+    border-radius: 17px 17px 0 0;
     padding: 16px 20px;
-    display: flex; align-items: center; justify-content: space-between; gap: 12px;
-    color: #ffffff;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px 12px;
+    flex-wrap: wrap; color: #ffffff;
 }
 .k360-ecard-hdr-l { display: flex; align-items: center; gap: 12px; }
 .k360-glass-ic {
@@ -792,9 +792,7 @@ DETAIL_CSS = ("""
 .k360-prio-pill.dusuk { background: #dcfce7; color: #166534; border: 1px solid #86efac; }
 
 .k360-ecard-body { padding: 16px 22px 16px 22px; display: flex; flex-direction: column; gap: 13px; flex: 1; justify-content: space-between; }
-.k360-ecard-mid {
-    display: grid; grid-template-columns: minmax(0, 1.15fr) auto; gap: 16px; align-items: center;
-}
+.k360-ecard-mid { display: grid; grid-template-columns: minmax(0, 1.15fr) auto; gap: 16px; align-items: center; }
 .k360-ecard-left { display: flex; flex-direction: column; gap: 13px; padding-right: 12px; border-right: 1px solid #e2e8f0; }
 .k360-ring-wrap { display: flex; align-items: center; gap: 12px; padding-left: 4px; }
 .k360-ring-meta-lbl { font-size: 0.78rem; color: #64748b; font-weight: 600; margin-bottom: 2px; }
@@ -803,32 +801,97 @@ DETAIL_CSS = ("""
 
 .k360-bar-track { height: 7px; border-radius: 999px; background: #e2e8f0; overflow: hidden; }
 .k360-bar-fill { height: 100%; border-radius: inherit; background: linear-gradient(90deg, #1d63dc 0%, #38bdf8 100%); }
-.k360-nlp-foot { display: flex; align-items: center; gap: 8px; font-size: 0.78rem; color: #334155; font-weight: 500; flex-wrap: wrap; }
-.k360-nlp-chip {
+
+/* NLP Göstergesi ve -1 / 0 / +1 Ölçek Alanı */
+.k360-nlp-panel {
+    background: #f8fbff; border: 1px solid #dce7f5; border-radius: 12px;
+    padding: 10px 13px; display: flex; flex-direction: column; gap: 8px;
+}
+.k360-nlp-top-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.k360-nlp-main-left { display: inline-flex; align-items: center; gap: 7px; flex-wrap: wrap; min-width: 0; }
+.k360-nlp-score-badge {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 3px 10px; border-radius: 8px; font-size: 0.80rem; font-weight: 800;
+    letter-spacing: -0.01em; white-space: nowrap;
+}
+.k360-nlp-scale-tag {
+    display: inline-flex; align-items: center; padding: 2.5px 8.5px;
+    border-radius: 999px; font-size: 0.73rem; font-weight: 750; white-space: nowrap;
+}
+.k360-nlp-reason-txt { font-size: 0.79rem; color: #1e293b; font-weight: 650; line-height: 1.35; }
+.k360-nlp-src-wrap { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.k360-nlp-source-pill {
     display: inline-flex; align-items: center; gap: 4px;
-    background: #e0f2fe; color: #0369a1; border: 1px solid #bae6fd;
-    border-radius: 7px; padding: 2px 8px; font-size: 0.72rem; font-weight: 800;
+    background: #eef4fc; border: 1px solid #d4e3f6; color: #334e73;
+    border-radius: 6px; padding: 2px 7px; font-size: 0.69rem; font-weight: 700; white-space: nowrap;
+}
+.k360-nlp-tip-right .k360-hover-tip {
+    left: auto; right: 0; top: auto; bottom: calc(100% + 9px); width: min(410px, 84vw);
+}
+.k360-nlp-meter-wrap { display: flex; flex-direction: column; gap: 3px; }
+.k360-nlp-meter-track {
+    position: relative; height: 7px; border-radius: 999px;
+    background: linear-gradient(90deg, #dc2626 0%, #f87171 28%, #94a3b8 50%, #4ade80 72%, #16a34a 100%);
+    margin: 3px 0 2px 0;
+}
+.k360-nlp-meter-zero {
+    position: absolute; left: 50%; top: -3px; bottom: -3px; width: 2px;
+    background: #475569; transform: translateX(-50%); border-radius: 2px;
+}
+.k360-nlp-meter-dot {
+    position: absolute; top: 50%; width: 13px; height: 13px; border-radius: 50%;
+    border: 2.2px solid #ffffff; box-shadow: 0 1px 5px rgba(15, 23, 42, 0.35);
+    transform: translate(-50%, -50%); z-index: 2;
+}
+.k360-nlp-meter-labels { display: flex; align-items: center; justify-content: space-between; font-size: 0.68rem; font-weight: 700; line-height: 1.1; }
+.k360-nlp-explain-box { font-size: 0.74rem; color: #334155; line-height: 1.46; border-top: 1px solid #e4edf8; padding-top: 6px; }
+.k360-nlp-explain-box strong { color: #0f294d; font-weight: 750; }
+
+/* Raporlama Formu */
+[class*="st-key-sd_card_t6"] [data-testid="stHorizontalBlock"] { align-items: center !important; gap: 16px !important; }
+[class*="st-key-sd_card_t6"] [data-testid="stDownloadButton"] { display: flex !important; justify-content: flex-end !important; width: 100% !important; margin-left: 0 !important; }
+[class*="st-key-sd_card_t6"] [data-testid="stDownloadButton"] button {
+    width: auto !important; max-width: 100% !important; min-height: 44px !important;
+    padding: 8px 18px !important; border-radius: 11px !important; font-weight: 700 !important; white-space: nowrap !important;
+}
+[class*="st-key-sd_rp_bot_dl"] [data-testid="stDownloadButton"] { display: flex !important; justify-content: flex-end !important; }
+[class*="st-key-sd_rp_bot_dl"] [data-testid="stDownloadButton"] button {
+    width: auto !important; min-width: 240px !important; min-height: 44px !important;
+    padding: 8px 20px !important; border-radius: 11px !important; font-weight: 700 !important;
+}
+@media (max-width: 1180px) {
+    [class*="st-key-sd_card_t6"] [data-testid="stDownloadButton"],
+    [class*="st-key-sd_rp_bot_dl"] [data-testid="stDownloadButton"] { justify-content: flex-start !important; }
+    [class*="st-key-sd_card_t6"] [data-testid="stDownloadButton"] button,
+    [class*="st-key-sd_rp_bot_dl"] [data-testid="stDownloadButton"] button { width: 100% !important; white-space: normal !important; }
+}
+.k360-rp-meta-strip { display: flex; align-items: center; gap: 7px 10px; flex-wrap: wrap; margin-top: 8px; }
+.k360-rp-chip {
+    display: inline-flex; align-items: center; gap: 5px;
+    background: #f4f8fe; border: 1px solid #d6e4f7; border-radius: 8px;
+    padding: 4px 10px; font-size: 0.78rem; color: #334e73; font-weight: 600;
+}
+.k360-rp-chip strong { color: #0b2447; font-weight: 800; }
+.k360-rp-sec-title {
+    font-size: 0.78rem; font-weight: 800; color: #1d4ed8;
+    text-transform: uppercase; letter-spacing: 0.04em;
+    margin: 10px 0 8px 0; padding-bottom: 4px; border-bottom: 1px solid #e6effa;
 }
 
 /* Kart 3: Arıza Sınıflandırması */
 .k360-fcard-hdr { display: flex; align-items: center; gap: 12px; padding: 18px 22px 12px 22px; }
 .k360-layer-ic {
-    width: 40px; height: 40px; border-radius: 11px;
-    background: #eaf2fd; color: #0b4a99;
+    width: 40px; height: 40px; border-radius: 11px; background: #eaf2fd; color: #0b4a99;
     display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
 }
 .k360-layer-ic svg { width: 22px; height: 22px; }
 .k360-fcard-rows { padding: 2px 20px 18px 20px; display: flex; flex-direction: column; gap: 8px; flex: 1; justify-content: center; }
 .k360-frow {
-    display: grid; grid-template-columns: 30px 158px minmax(0, 1fr);
-    align-items: center; gap: 10px;
-    background: #f5f8fc; border: 1px solid #e6eef8;
+    display: grid; grid-template-columns: 30px minmax(110px, 152px) minmax(0, 1fr);
+    align-items: center; gap: 10px; background: #f5f8fc; border: 1px solid #e6eef8;
     border-radius: 11px; padding: 8px 12px;
 }
-.k360-frow-ic {
-    width: 26px; height: 26px; border-radius: 8px;
-    display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
-}
+.k360-frow-ic { width: 26px; height: 26px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
 .k360-frow-ic svg { width: 15px; height: 15px; }
 .k360-frow-ic.blue { background: #dbeafe; color: #1d4ed8; }
 .k360-frow-ic.indigo { background: #e0e7ff; color: #4338ca; }
@@ -841,10 +904,10 @@ DETAIL_CSS = ("""
 /* Kart 4: NLP Analiz Sonuçları */
 .k360-ncard-banner {
     background: linear-gradient(135deg, #4338ca 0%, #5b46e5 55%, #7c5dfa 100%);
-    padding: 16px 20px;
-    display: flex; align-items: center; justify-content: space-between; gap: 12px;
-    color: #ffffff;
+    border-radius: 17px 17px 0 0; padding: 16px 20px 15px 20px;
+    display: flex; flex-direction: column; align-items: stretch; gap: 12px; color: #ffffff;
 }
+.k360-ncard-banner-top { display: flex; align-items: center; justify-content: space-between; gap: 10px 12px; flex-wrap: wrap; width: 100%; }
 .k360-ai-chip-ic {
     width: 40px; height: 40px; border-radius: 11px;
     background: rgba(255, 255, 255, 0.16); border: 1px solid rgba(255, 255, 255, 0.28);
@@ -857,58 +920,46 @@ DETAIL_CSS = ("""
     background: rgba(255, 255, 255, 0.94); color: #4338ca;
     padding: 5px 12px; border-radius: 999px; font-size: 0.75rem; font-weight: 750; white-space: nowrap;
 }
-.k360-ncard-body { padding: 15px 20px 18px 20px; display: flex; flex-direction: column; gap: 14px; flex: 1; justify-content: space-between; }
-.k360-nlp-triples {
-    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 10px; align-items: center;
+.k360-ncard-body { padding: 15px 20px 18px 20px; display: flex; flex-direction: column; gap: 12px; flex: 1; justify-content: space-between; }
+.k360-ncard-scale-box {
+    background: rgba(255, 255, 255, 0.97); border: 1px solid rgba(255, 255, 255, 0.72);
+    border-radius: 12px; padding: 9px 13px 8px 13px;
+    display: flex; flex-direction: column; gap: 6px;
+    box-shadow: 0 4px 14px rgba(30, 27, 75, 0.16); color: #0f172a; width: 100%; box-sizing: border-box;
 }
-.k360-ntile {
-    display: flex; align-items: center; gap: 9px; min-width: 0;
-    padding-right: 8px; border-right: 1px solid #e2e8f0;
-}
+.k360-nlp-triples { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; align-items: center; }
+.k360-ntile { display: flex; align-items: center; gap: 9px; min-width: 0; padding-right: 8px; border-right: 1px solid #e2e8f0; }
 .k360-ntile:last-child { border-right: none; padding-right: 0; }
-.k360-ntile-ic {
-    width: 34px; height: 34px; border-radius: 50%;
-    display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
-}
+.k360-ntile-ic { width: 34px; height: 34px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
 .k360-ntile-ic svg { width: 17px; height: 17px; }
 .k360-ntile-ic.green { background: #dcfce7; color: #16a34a; }
 .k360-ntile-ic.rose { background: #fee2e2; color: #dc2626; }
 .k360-ntile-ic.blue { background: #dbeafe; color: #2563eb; }
 .k360-ntile-ic.amber { background: #fef3c7; color: #d97706; }
+.k360-ntile-ic.gray { background: #f1f5f9; color: #475569; }
 .k360-ntile-lbl { font-size: 0.72rem; color: #64748b; font-weight: 600; margin-bottom: 3px; white-space: nowrap; }
 .k360-ntile-tag {
-    display: inline-block; padding: 2px 9px; border-radius: 7px;
-    font-size: 0.75rem; font-weight: 750; line-height: 1.3; max-width: 100%;
+    display: inline-block; padding: 2.5px 8.5px; border-radius: 7px;
+    font-size: 0.74rem; font-weight: 750; line-height: 1.3; max-width: 100%;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.k360-ntile-tag.rose { background: #fee2e2; color: #b91c1c; }
+.k360-ntile-tag.rose { background: #fee2e2; color: #b91c1c; border: 1px solid #fecaca; }
 .k360-ntile-tag.blue { background: #dbeafe; color: #1d4ed8; }
-.k360-ntile-tag.green { background: #dcfce7; color: #15803d; }
+.k360-ntile-tag.green { background: #dcfce7; color: #15803d; border: 1px solid #bbf7d0; }
 .k360-ntile-tag.amber { background: #fef3c7; color: #b45309; }
+.k360-ntile-tag.gray { background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; }
 
 .k360-nlp-highlights {
     position: relative; overflow: hidden;
     background: linear-gradient(135deg, #f3f5fc 0%, #eef2ff 100%);
-    border: 1px solid #dce3f9; border-radius: 13px;
-    padding: 13px 16px;
+    border: 1px solid #dce3f9; border-radius: 13px; padding: 13px 16px;
 }
-.k360-nlp-hl-title {
-    display: flex; align-items: center; gap: 7px;
-    font-size: 0.86rem; font-weight: 800; color: #1e293b; margin-bottom: 7px;
-    position: relative; z-index: 2;
-}
-.k360-nlp-hl-list {
-    margin: 0; padding-left: 18px; font-size: 0.80rem; color: #334155;
-    line-height: 1.58; position: relative; z-index: 2; max-width: 86%;
-}
+.k360-nlp-hl-title { display: flex; align-items: center; gap: 7px; font-size: 0.86rem; font-weight: 800; color: #1e293b; margin-bottom: 7px; position: relative; z-index: 2; }
+.k360-nlp-hl-list { margin: 0; padding-left: 18px; font-size: 0.80rem; color: #334155; line-height: 1.58; position: relative; z-index: 2; max-width: 86%; }
 .k360-nlp-hl-list li + li { margin-top: 3px; }
-.k360-nlp-mesh {
-    position: absolute; right: -8px; bottom: -10px; width: 125px; height: 110px;
-    opacity: 0.35; pointer-events: none; z-index: 1;
-}
+.k360-nlp-mesh { position: absolute; right: -8px; bottom: -10px; width: 125px; height: 110px; opacity: 0.35; pointer-events: none; z-index: 1; }
 
-/* Mevcut Metin Kartları ve Diğer Sekmeler İçin Uyumlu Stiller */
+/* Metin Kartları ve Genel Butonlar */
 .k360-card { border: 1px solid #dfe9f5; border-radius: 15px; padding: 20px 24px; margin: 4px 0 16px; background: #ffffff; box-shadow: 0 4px 14px rgba(15, 38, 74, 0.04); min-width: 0; }
 .k360-card h3 { font-size: 1rem; font-weight: 750; letter-spacing: -.015em; padding: 0; margin: 0 0 12px; color: #0b4a99; }
 .k360-narrative.solution h3 { color: #0f766e; }
@@ -917,113 +968,54 @@ DETAIL_CSS = ("""
 .k360-narrative { border-left: 4px solid #1d63c6; }
 .k360-narrative.solution { border-left-color: #0d9488; }
 .k360-text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.8; font-size: .9rem; color: #1e293b; }
-.k360-summary { display: grid; grid-template-columns: minmax(180px, 1fr) 3fr; gap: 28px; }
-.k360-summary-count { font-size: 2.4rem; font-weight: 750; letter-spacing: -.05em; line-height: 1.25; }
-.k360-summary ul { padding-left: 18px; margin: 0; line-height: 1.8; font-size: .88rem; }
-.k360-summary li + li { margin-top: 10px; }
-.k360-profile { display: flex; flex-wrap: wrap; gap: 8px 18px; font-size: .85rem; padding: 14px 18px; border: 1px solid rgba(100,116,139,.22); border-radius: 10px; margin-bottom: 18px; }
 .block-container:has(.k360-detail-marker) button[kind="primary"] { background: #155eef; border-color: #155eef; color: white; border-radius: 9px; }
 .block-container:has(.k360-detail-marker) button[kind="primary"]:hover { background: #0f4bc4; border-color: #0f4bc4; }
 .block-container:has(.k360-detail-marker) [data-testid="stForm"] { border-radius: 12px; }
-.block-container:has(.k360-detail-marker) [data-testid="stRadio"] [role="radiogroup"] { flex-wrap: wrap; gap: 12px; }
-.block-container:has(.k360-detail-marker) [data-testid="stRadio"] [role="radiogroup"] > label { border: 1px solid #d8e5f6; border-radius: 14px; padding: 13px 16px; flex: 1 1 220px; align-items: flex-start; background: #ffffff; box-shadow: 0 3px 10px rgba(15, 38, 74, 0.035); transition: all 0.16s ease; }
-.block-container:has(.k360-detail-marker) [data-testid="stRadio"] [role="radiogroup"] > label:hover { border-color: #93c5fd; background: #f8fbff; }
-.block-container:has(.k360-detail-marker) [data-testid="stRadio"] [role="radiogroup"] > label:has(input:checked) { border: 1.5px solid #2563eb; background: linear-gradient(135deg, #eff6ff 0%, #f8fbff 100%); box-shadow: 0 6px 18px rgba(37, 99, 235, 0.11); }
 
-/* Tarihçe ve Benzerlik — Olay ve Öncelik Değerlendirmesi ile Birebir Uyumlu Kurumsal Lacivert Başlıklar */
+/* Tarihçe ve Benzerlik */
 .k360-sim-dna-banner {
     background: linear-gradient(135deg, #092c5e 0%, #124891 58%, #1d62bd 100%);
-    border: 1px solid #0c3973;
-    border-radius: 18px;
-    padding: 18px 22px;
-    color: #ffffff;
-    box-shadow: 0 8px 24px rgba(9, 44, 94, 0.14);
-    margin-bottom: 14px;
+    border: 1px solid #0c3973; border-radius: 18px; padding: 18px 22px;
+    color: #ffffff; box-shadow: 0 8px 24px rgba(9, 44, 94, 0.14); margin-bottom: 14px;
 }
-.k360-sim-dna-top {
-    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
-    margin-bottom: 14px;
-}
+.k360-sim-dna-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
 .k360-sim-dna-ic {
     width: 42px; height: 42px; border-radius: 11px;
     background: rgba(255, 255, 255, 0.14); border: 1px solid rgba(255, 255, 255, 0.24);
-    display: inline-flex; align-items: center; justify-content: center;
-    color: #7dd3fc; flex-shrink: 0;
+    display: inline-flex; align-items: center; justify-content: center; color: #7dd3fc; flex-shrink: 0;
 }
 .k360-sim-dna-ic svg { width: 21px; height: 21px; }
 .k360-sim-dna-title { font-size: 1.08rem; font-weight: 800; color: #ffffff !important; margin: 0; line-height: 1.22; }
 .k360-sim-dna-sub { font-size: 0.79rem; color: #cbd5e1 !important; margin: 2px 0 0 0; font-weight: 500; }
-.k360-sim-capa-pill {
-    display: inline-flex; align-items: center; gap: 6px;
-    padding: 6px 13px; border-radius: 999px; font-size: 0.75rem; font-weight: 750;
-}
+.k360-sim-capa-pill { display: inline-flex; align-items: center; gap: 6px; padding: 6px 13px; border-radius: 999px; font-size: 0.75rem; font-weight: 750; }
 .k360-sim-capa-pill.warn { background: #fef3c7; color: #92400e; border: 1px solid #fde68a; }
 .k360-sim-capa-pill.ok { background: #dcfce7; color: #166534; border: 1px solid #86efac; }
-.k360-sim-chips {
-    display: flex; flex-wrap: wrap; gap: 8px;
-}
-.k360-sim-chip {
-    background: rgba(255, 255, 255, 0.13);
-    border: 1px solid rgba(255, 255, 255, 0.24);
-    border-radius: 10px;
-    padding: 5px 12px;
-    font-size: 0.79rem;
-    color: #dbeafe;
-}
+.k360-sim-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.k360-sim-chip { background: rgba(255, 255, 255, 0.13); border: 1px solid rgba(255, 255, 255, 0.24); border-radius: 10px; padding: 5px 12px; font-size: 0.79rem; color: #dbeafe; }
 .k360-sim-chip strong { color: #ffffff; font-weight: 750; margin-left: 4px; }
 
-/* Kapsam Seçici Modern Kart-Butonlar (Kırmızı Radyo Noktası Olmadan) */
 .st-key-sim_scope_bar button {
-    border-radius: 14px !important;
-    min-height: 62px !important;
-    padding: 10px 16px !important;
-    text-align: left !important;
-    justify-content: flex-start !important;
-    transition: all 0.16s ease !important;
+    border-radius: 14px !important; min-height: 62px !important; padding: 10px 16px !important;
+    text-align: left !important; justify-content: flex-start !important; transition: all 0.16s ease !important;
 }
 .st-key-sim_scope_bar button[kind="secondary"] {
-    background: #ffffff !important;
-    border: 1px solid #dde7f4 !important;
-    color: #354e6e !important;
+    background: #ffffff !important; border: 1px solid #dde7f4 !important; color: #354e6e !important;
     box-shadow: 0 2px 8px rgba(15, 38, 74, 0.03) !important;
 }
-.st-key-sim_scope_bar button[kind="secondary"]:hover {
-    background: #f6faff !important;
-    border-color: #accaf0 !important;
-}
+.st-key-sim_scope_bar button[kind="secondary"]:hover { background: #f6faff !important; border-color: #accaf0 !important; }
 .st-key-sim_scope_bar button[kind="primary"] {
     background: linear-gradient(135deg, #e8f2fe 0%, #f3f8ff 100%) !important;
-    border: 1.5px solid #5695e8 !important;
-    color: #14396b !important;
+    border: 1.5px solid #5695e8 !important; color: #14396b !important;
     box-shadow: 0 4px 14px rgba(59, 130, 246, 0.10) !important;
 }
-.st-key-sim_scope_bar button p {
-    font-size: 0.84rem !important;
-    line-height: 1.38 !important;
-    margin: 0 !important;
-    color: inherit !important;
-}
+.st-key-sim_scope_bar button p { font-size: 0.84rem !important; line-height: 1.38 !important; margin: 0 !important; color: inherit !important; }
 
-.k360-sim-kpi-grid {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 14px;
-    margin: 12px 0 16px 0;
-}
+.k360-sim-kpi-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin: 12px 0 16px 0; }
 .k360-sim-kpi {
-    background: #ffffff;
-    border: 1px solid #e1ebf6;
-    border-radius: 16px;
-    padding: 15px 17px;
-    box-shadow: 0 4px 16px rgba(15, 38, 74, 0.038);
-    display: flex;
-    align-items: flex-start;
-    gap: 12px;
+    background: #ffffff; border: 1px solid #e1ebf6; border-radius: 16px; padding: 15px 17px;
+    box-shadow: 0 4px 16px rgba(15, 38, 74, 0.038); display: flex; align-items: flex-start; gap: 12px;
 }
-.k360-sim-kpi-ic {
-    width: 40px; height: 40px; flex: 0 0 40px; border-radius: 11px;
-    display: inline-flex; align-items: center; justify-content: center;
-}
+.k360-sim-kpi-ic { width: 40px; height: 40px; flex: 0 0 40px; border-radius: 11px; display: inline-flex; align-items: center; justify-content: center; }
 .k360-sim-kpi-ic svg { width: 20px; height: 20px; }
 .k360-sim-kpi-ic.blue { background: #e8f2fe; color: #2563eb; }
 .k360-sim-kpi-ic.emerald { background: #e8f7ef; color: #1f8a58; }
@@ -1033,26 +1025,18 @@ DETAIL_CSS = ("""
 .k360-sim-kpi-val.compact { font-size: 0.96rem; line-height: 1.28; }
 .k360-sim-kpi-sub { font-size: 0.74rem; color: #5b7290; margin-top: 4px; font-weight: 500; }
 
-/* Kalite Mühendisi Karar Destek Özeti — Olay ve Öncelik Değerlendirmesi ile Aynı Kurumsal Lacivert Başlık */
 .k360-sim-decision-card {
-    background: #ffffff;
-    border: 1px solid #dbe7f7;
-    border-radius: 18px;
-    box-shadow: 0 8px 26px rgba(15, 38, 74, 0.06);
-    overflow: hidden;
-    margin-bottom: 16px;
+    background: #ffffff; border: 1px solid #dbe7f7; border-radius: 18px;
+    box-shadow: 0 8px 26px rgba(15, 38, 74, 0.06); overflow: hidden; margin-bottom: 16px;
 }
 .k360-sim-dec-hdr {
     background: linear-gradient(135deg, #092c5e 0%, #124891 58%, #1d62bd 100%);
-    padding: 16px 20px;
-    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
-    color: #ffffff;
+    padding: 16px 20px; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; color: #ffffff;
 }
 .k360-sim-dec-ic {
     width: 40px; height: 40px; border-radius: 11px;
     background: rgba(255, 255, 255, 0.14); border: 1px solid rgba(255, 255, 255, 0.24);
-    display: inline-flex; align-items: center; justify-content: center;
-    color: #7dd3fc; flex-shrink: 0;
+    display: inline-flex; align-items: center; justify-content: center; color: #7dd3fc; flex-shrink: 0;
 }
 .k360-sim-dec-ic svg { width: 20px; height: 20px; }
 .k360-sim-dec-t { font-size: 1.04rem; font-weight: 800; color: #ffffff !important; margin: 0; line-height: 1.22; }
@@ -1062,65 +1046,37 @@ DETAIL_CSS = ("""
     background: #fef3c7; color: #92400e; border: 1px solid #fde68a;
     padding: 5px 12px; border-radius: 999px; font-size: 0.75rem; font-weight: 750;
 }
-.k360-sim-decision-body {
-    padding: 15px 20px 17px 20px;
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 11px 16px;
-}
+.k360-sim-decision-body { padding: 15px 20px 17px 20px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 11px 16px; }
 .k360-sim-insight-item {
     display: flex; align-items: flex-start; gap: 10px;
-    background: #f8fbfe; border: 1px solid #e6eff9;
-    border-left: 3px solid #6da2e8;
-    border-radius: 11px; padding: 11px 14px;
-    font-size: 0.82rem; color: #274060; line-height: 1.52;
-}
-.k360-sim-chart-hdr {
-    padding: 15px 18px 4px 18px;
-    display: flex; align-items: center; justify-content: space-between;
+    background: #f8fbfe; border: 1px solid #e6eff9; border-left: 3px solid #6da2e8;
+    border-radius: 11px; padding: 11px 14px; font-size: 0.82rem; color: #274060; line-height: 1.52;
 }
 .k360-sim-chart-t { font-size: 0.94rem; font-weight: 800; color: #163256; margin: 0; }
 .k360-sim-chart-s { font-size: 0.75rem; color: #647b99; margin: 2px 0 0 0; }
 .st-key-sim_table_wrap [data-testid="stDataFrame"] {
-    --gdg-bg-header: #eaf2fc !important;
-    --gdg-bg-header-has-focus: #dfecfb !important;
-    --gdg-text-header: #163256 !important;
-    --gdg-bg-cell: #ffffff !important;
-    --gdg-bg-cell-medium: #f9fbff !important;
-    --gdg-border-color: #e8eff8 !important;
-    --gdg-accent-color: #3b82f6 !important;
-    border: 1px solid #dfeaf7 !important;
-    border-radius: 12px !important;
-    overflow: hidden !important;
+    --gdg-bg-header: #eaf2fc !important; --gdg-bg-header-has-focus: #dfecfb !important;
+    --gdg-text-header: #163256 !important; --gdg-bg-cell: #ffffff !important;
+    --gdg-bg-cell-medium: #f9fbff !important; --gdg-border-color: #e8eff8 !important;
+    --gdg-accent-color: #3b82f6 !important; border: 1px solid #dfeaf7 !important;
+    border-radius: 12px !important; overflow: hidden !important;
 }
 
-/* Açılır Yan Yana Vaka Karşılaştırma (Diff Görünümü) Paneli */
+/* Diff Karşılaştırma Paneli */
 .st-key-sim_diff_panel_card {
-    background: #ffffff !important;
-    border: 1.5px solid #c9ddf4 !important;
-    border-radius: 18px !important;
-    padding: 16px 18px 18px 18px !important;
+    background: #ffffff !important; border: 1.5px solid #c9ddf4 !important;
+    border-radius: 18px !important; padding: 16px 18px 18px 18px !important;
     box-shadow: 0 10px 30px rgba(24, 58, 104, 0.08) !important;
 }
 .k360-diff-hdr {
     background: linear-gradient(135deg, #edf4fc 0%, #f5f9ff 60%, #eaf4f2 100%);
-    border: 1px solid #d5e4f5;
-    border-radius: 14px;
-    padding: 13px 16px;
-    margin-bottom: 12px;
+    border: 1px solid #d5e4f5; border-radius: 14px; padding: 13px 16px; margin-bottom: 12px;
 }
-.k360-diff-hdr-top {
-    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
-}
+.k360-diff-hdr-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .k360-diff-title { font-size: 0.96rem; font-weight: 800; color: #153154; margin: 0; }
 .k360-diff-sub { font-size: 0.74rem; color: #5b7290; margin-top: 2px; }
-.k360-diff-vs-row {
-    display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px;
-}
-.k360-diff-case-pill {
-    display: inline-flex; align-items: center; gap: 6px;
-    padding: 5px 11px; border-radius: 9px; font-size: 0.78rem; font-weight: 750;
-}
+.k360-diff-vs-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+.k360-diff-case-pill { display: inline-flex; align-items: center; gap: 6px; padding: 5px 11px; border-radius: 9px; font-size: 0.78rem; font-weight: 750; }
 .k360-diff-case-pill.curr { background: #e8f2fe; color: #18498f; border: 1px solid #c7ddf8; }
 .k360-diff-case-pill.cand { background: #e8f7f0; color: #166544; border: 1px solid #bfe4d1; }
 .k360-diff-score-pill {
@@ -1128,144 +1084,80 @@ DETAIL_CSS = ("""
     background: #ffffff; color: #1d4ed8; border: 1px solid #c8dcf6;
     padding: 4px 10px; border-radius: 999px; font-size: 0.75rem; font-weight: 800;
 }
-
-.k360-diff-tag-box {
-    background: #f9fbfe; border: 1px solid #e4edf8; border-radius: 12px;
-    padding: 10px 12px; margin-bottom: 12px;
-}
+.k360-diff-tag-box { background: #f9fbfe; border: 1px solid #e4edf8; border-radius: 12px; padding: 10px 12px; margin-bottom: 12px; }
 .k360-diff-tag-lbl { font-size: 0.72rem; font-weight: 700; color: #566e8d; margin-bottom: 6px; text-transform: uppercase; letter-spacing: 0.02em; }
 .k360-diff-tags { display: flex; flex-wrap: wrap; gap: 6px; }
-.k360-dtag {
-    display: inline-block; padding: 3px 9px; border-radius: 7px; font-size: 0.74rem; font-weight: 600;
-}
+.k360-dtag { display: inline-block; padding: 3px 9px; border-radius: 7px; font-size: 0.74rem; font-weight: 600; }
 .k360-dtag.same { background: #eaf7f0; color: #1b6944; border: 1px solid #c5e7d4; }
 .k360-dtag.diff { background: #fef6e7; color: #8c550b; border: 1px solid #f3dcab; }
-
 .k360-diff-matrix {
-    width: 100%; border-collapse: separate; border-spacing: 0;
+    width: 100%; table-layout: fixed; border-collapse: separate; border-spacing: 0;
     border: 1px solid #e1ebf7; border-radius: 12px; overflow: hidden;
-    font-size: 0.79rem; margin-bottom: 14px;
+    font-size: 0.79rem; margin-bottom: 14px; box-sizing: border-box;
 }
-.k360-diff-matrix th {
-    background: #eef4fc; color: #183458; font-weight: 750;
-    padding: 8px 10px; text-align: left; border-bottom: 1px solid #dce8f6;
-}
-.k360-diff-matrix td {
-    padding: 8px 10px; border-bottom: 1px solid #edf2f9; color: #253d5e; vertical-align: top;
-    overflow-wrap: anywhere;
-}
+.k360-diff-matrix th { background: #eef4fc; color: #183458; font-weight: 750; padding: 8px 10px; text-align: left; border-bottom: 1px solid #dce8f6; }
+.k360-diff-matrix td { padding: 8px 10px; border-bottom: 1px solid #edf2f9; color: #253d5e; vertical-align: top; overflow-wrap: anywhere; }
 .k360-diff-matrix tr:last-child td { border-bottom: none; }
 .k360-diff-matrix td.fld { font-weight: 700; color: #4e6585; width: 22%; background: #fbfdff; }
 .k360-diff-matrix td.st-col { width: 13%; text-align: center; white-space: nowrap; }
-.k360-m-badge {
-    display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.70rem; font-weight: 750;
-}
+.k360-m-badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.70rem; font-weight: 750; }
 .k360-m-badge.same { background: #eaf7f0; color: #1b6944; }
 .k360-m-badge.diff { background: #fef5e5; color: #94590c; }
-
-.k360-diff-legend {
-    display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
-    font-size: 0.74rem; color: #566e8d; margin: 4px 0 8px 0;
-}
-.k360-hl-shared {
-    background: #dff0fe; color: #124275; padding: 1px 4px; border-radius: 4px; font-weight: 600;
-}
-.k360-hl-unique {
-    background: #fef4de; color: #7c4b09; padding: 1px 4px; border-radius: 4px;
-}
-.k360-diff-text-grid {
-    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-bottom: 12px;
-}
-.k360-diff-text-col {
-    background: #fbfdff; border: 1px solid #e1ebf7; border-radius: 12px; padding: 11px 13px;
-    max-height: 235px; overflow-y: auto;
-}
+.k360-diff-legend { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; font-size: 0.74rem; color: #566e8d; margin: 4px 0 8px 0; }
+.k360-hl-shared { background: #dff0fe; color: #124275; padding: 1px 4px; border-radius: 4px; font-weight: 600; }
+.k360-hl-unique { background: #fef4de; color: #7c4b09; padding: 1px 4px; border-radius: 4px; }
+.k360-diff-text-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-bottom: 12px; }
+.k360-diff-text-col { background: #fbfdff; border: 1px solid #e1ebf7; border-radius: 12px; padding: 11px 13px; max-height: 235px; overflow-y: auto; }
 .k360-diff-text-col.cand { background: #fafdfb; border-color: #d8ece2; }
-.k360-diff-col-hdr {
-    font-size: 0.73rem; font-weight: 800; color: #365278; text-transform: uppercase;
-    letter-spacing: 0.02em; margin-bottom: 6px; padding-bottom: 5px; border-bottom: 1px solid #e8f0fa;
-}
+.k360-diff-col-hdr { font-size: 0.73rem; font-weight: 800; color: #365278; text-transform: uppercase; letter-spacing: 0.02em; margin-bottom: 6px; padding-bottom: 5px; border-bottom: 1px solid #e8f0fa; }
 .k360-diff-text-col.cand .k360-diff-col-hdr { color: #1c6645; border-bottom-color: #dff0e7; }
-.k360-diff-prose {
-    font-size: 0.80rem; line-height: 1.62; color: #243b59; overflow-wrap: anywhere;
-}
+.k360-diff-prose { font-size: 0.80rem; line-height: 1.62; color: #243b59; overflow-wrap: anywhere; }
 
-/* İş Akışı ve Takip Sekmesi Stilleri */
+/* İş Akışı ve Takip */
 .k360-wf-id-bar {
     display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
     background: linear-gradient(90deg, #eaf3ff 0%, #f3f8ff 100%);
-    border: 1px solid #cfe1f8; border-radius: 12px;
-    padding: 11px 16px; margin: 6px 0 12px 0;
+    border: 1px solid #cfe1f8; border-radius: 12px; padding: 11px 16px; margin: 6px 0 12px 0;
 }
-.k360-wf-id-left {
-    display: inline-flex; align-items: center; gap: 10px;
-    font-size: 0.90rem; font-weight: 750; color: #164994;
-}
+.k360-wf-id-left { display: inline-flex; align-items: center; gap: 10px; font-size: 0.90rem; font-weight: 750; color: #164994; }
 .k360-wf-id-badge {
     display: inline-flex; align-items: center; justify-content: center;
     background: linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%);
-    color: #ffffff; font-size: 0.70rem; font-weight: 800;
-    padding: 3px 7px; border-radius: 6px; letter-spacing: 0.04em;
+    color: #ffffff; font-size: 0.70rem; font-weight: 800; padding: 3px 7px; border-radius: 6px; letter-spacing: 0.04em;
 }
-.k360-wf-state-pill {
-    display: inline-flex; align-items: center; gap: 6px;
-    padding: 4px 12px; border-radius: 999px; font-size: 0.76rem; font-weight: 750;
-}
+.k360-wf-state-pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 12px; border-radius: 999px; font-size: 0.76rem; font-weight: 750; }
 .k360-wf-state-pill.active { background: #ecfdf5; border: 1px solid #a7f3d0; color: #065f46; }
 .k360-wf-state-pill.idle { background: #fef3c7; border: 1px solid #fde68a; color: #92400e; }
-.k360-wf-summary-line {
-    font-size: 0.88rem; color: #1e3a5f; margin: 4px 0 14px 0; line-height: 1.5;
-}
-.k360-wf-kpi-grid {
-    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 12px; margin-bottom: 12px;
-}
-.k360-wf-kpi {
-    background: #f8fbff; border: 1px solid #dfeaf8; border-radius: 13px;
-    padding: 13px 15px;
-}
-.k360-wf-kpi-lbl {
-    font-size: 0.74rem; font-weight: 700; color: #647b99;
-    text-transform: uppercase; letter-spacing: 0.02em; margin-bottom: 4px;
-}
-.k360-wf-kpi-val {
-    font-size: 1.24rem; font-weight: 800; color: #0b2447; line-height: 1.2;
-    overflow-wrap: anywhere;
-}
-.k360-wf-kpi-sub {
-    font-size: 0.74rem; color: #5b7290; margin-top: 3px; font-weight: 500;
-}
-.k360-wf-timestamps {
-    font-size: 0.78rem; color: #64748b; padding-top: 6px;
-    border-top: 1px solid #ebf1fa;
-}
+.k360-wf-summary-line { font-size: 0.88rem; color: #1e3a5f; margin: 4px 0 14px 0; line-height: 1.5; }
+.k360-wf-kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 12px; }
+.k360-wf-kpi { background: #f8fbff; border: 1px solid #dfeaf8; border-radius: 13px; padding: 13px 15px; }
+.k360-wf-kpi-lbl { font-size: 0.74rem; font-weight: 700; color: #647b99; text-transform: uppercase; letter-spacing: 0.02em; margin-bottom: 4px; }
+.k360-wf-kpi-val { font-size: 1.24rem; font-weight: 800; color: #0b2447; line-height: 1.2; overflow-wrap: anywhere; }
+.k360-wf-kpi-sub { font-size: 0.74rem; color: #5b7290; margin-top: 3px; font-weight: 500; }
+.k360-wf-timestamps { font-size: 0.78rem; color: #64748b; padding-top: 6px; border-top: 1px solid #ebf1fa; }
 .k360-wf-open-box {
     background: linear-gradient(135deg, #f8fbff 0%, #eff6ff 100%);
-    border: 1.5px dashed #93c5fd; border-radius: 14px;
-    padding: 18px 20px; margin-bottom: 12px;
+    border: 1.5px dashed #93c5fd; border-radius: 14px; padding: 18px 20px; margin-bottom: 12px;
 }
-.k360-wf-open-title {
-    font-size: 0.98rem; font-weight: 800; color: #0b2447; margin: 0 0 4px 0;
-}
-.k360-wf-open-sub {
-    font-size: 0.84rem; color: #475569; margin: 0; line-height: 1.5;
-}
+.k360-wf-open-title { font-size: 0.98rem; font-weight: 800; color: #0b2447; margin: 0 0 4px 0; }
+.k360-wf-open-sub { font-size: 0.84rem; color: #475569; margin: 0; line-height: 1.5; }
 .st-key-sd_card_wf_form label[data-baseweb="checkbox"]:has(input:checked) > div:first-child {
     background-color: #2563eb !important; border-color: #2563eb !important;
 }
 
-@media (max-width: 1100px) {
-    .k360-sim-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@media (max-width: 1120px) {
+    .k360-v2-grid-top, .k360-v2-grid-bot { grid-template-columns: 1fr; }
+    .k360-sim-kpi-grid { grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); }
     .k360-sim-decision-body, .k360-diff-text-grid { grid-template-columns: 1fr; }
+    .k360-wf-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 980px) {
- .k360-v2-grid-top, .k360-v2-grid-bot, .k360-summary { grid-template-columns: 1fr; }
- .k360-ecard-mid { grid-template-columns: 1fr; }
- .k360-ecard-left { border-right: none; padding-right: 0; border-bottom: 1px solid #e2e8f0; padding-bottom: 12px; }
- .k360-nlp-triples { grid-template-columns: 1fr; }
- .k360-ntile { border-right: none; padding-bottom: 6px; border-bottom: 1px solid #e2e8f0; }
- .k360-frow { grid-template-columns: 28px 130px minmax(0, 1fr); }
- .k360-wf-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .k360-ecard-mid { grid-template-columns: 1fr; }
+    .k360-ecard-left { border-right: none; padding-right: 0; border-bottom: 1px solid #e2e8f0; padding-bottom: 12px; }
+    .k360-nlp-triples { grid-template-columns: 1fr; }
+    .k360-ntile { border-right: none; padding-bottom: 6px; border-bottom: 1px solid #e2e8f0; }
+    .k360-frow { grid-template-columns: 28px minmax(100px, 130px) minmax(0, 1fr); }
+    .k360-nlp-hl-list { max-width: 100%; }
 }
 </style>
 """
@@ -1276,15 +1168,6 @@ def _detail_value(value):
     return escape(str(value if value is not None and str(value).strip() else "Belirtilmemiş"))
 
 
-def _detail_fields(title, fields):
-    rows = "".join(
-        f'<div class="k360-field{ " wide" if wide else "" }"><dt>{escape(label)}</dt>'
-        f'<dd>{_detail_value(value)}</dd></div>'
-        for label, value, wide in fields
-    )
-    return f'<section class="k360-card"><h3>{escape(title)}</h3><dl class="k360-fields">{rows}</dl></section>'
-
-
 def _detail_text(title, text, solution=False):
     variant = " solution" if solution else ""
     st.markdown(
@@ -1292,6 +1175,210 @@ def _detail_text(title, text, solution=False):
         f'<div class="k360-text">{_detail_value(text)}</div></section>',
         unsafe_allow_html=True,
     )
+
+
+def render_complaint_reporting_panel(
+    d: dict,
+    user: dict,
+    exact_match_df: pd.DataFrame = None,
+    same_model_df: pd.DataFrame = None,
+    key_prefix: str = "detail",
+):
+    """Mevcut build_fr66_pdf motorunu değiştirmeden Raporlama başlığı altında sade ve hızlı PDF rapor arayüzü sunar."""
+    cid = int(d.get("id"))
+    wf = get_workflow(cid)
+    s_score, p_rank, auto_prio, p_reason = sync_complaint_priority(d, preserve_priority=bool(wf))
+    nlp_meta = describe_nlp_score(s_score)
+
+    raw_desc = str(d.get("description") or "FDA vaka metni belirtilmemiş.")
+    raw_plan_db = str(d.get("action_plan") or "").strip()
+    is_report_empty = (not raw_plan_db) or (raw_plan_db == "Üretici inceleme/servis raporu henüz girilmemiş.")
+    raw_plan = "Üretici inceleme/servis raporu henüz girilmemiş." if is_report_empty else raw_plan_db
+
+    tr_desc_val = str(d.get("tr_description") or "").strip()
+    tr_plan_val = str(d.get("tr_action_plan") or "").strip()
+    disp_desc = tr_desc_val if tr_desc_val else raw_desc
+    disp_plan = tr_plan_val if tr_plan_val else raw_plan
+
+    raw_prod = str(d.get("product") or "")
+    mfr_match = re.search(r"\[(.*?)\]", raw_prod)
+    if mfr_match:
+        clean_product = re.sub(r"\s*\[.*?\]", "", raw_prod).strip()
+    elif "Üretici:" in str(d.get("findings") or ""):
+        clean_product = raw_prod
+    else:
+        clean_product = raw_prod or "Midas Rex EM800"
+
+    findings_text = str(d.get("findings") or "")
+    if "Olay Türü:" in findings_text:
+        event_type = findings_text.split("Olay Türü:")[1].split("|")[0].strip()
+    elif auto_prio == "Kritik" or bool(d.get("urgent_return")):
+        event_type = "Serious Injury"
+    else:
+        event_type = "Malfunction"
+
+    saved_models = get_saved_models()
+    curr_model = extract_model_code(d.get("product"), d.get("findings"), saved_models)
+    current_failure = classify_failure(d)
+    curr_cause = current_failure.subtype
+    curr_validity = classify_validity(d)
+
+    if exact_match_df is None or same_model_df is None:
+        _, same_model_df, _, exact_match_df = _load_similarity_pools(cid, curr_model, curr_cause, saved_models)
+
+    ref_pool = exact_match_df if not exact_match_df.empty else same_model_df
+    has_sim_default = "Evet" if not ref_pool.empty else "Hayır"
+    if not ref_pool.empty:
+        sim_ms_default = f"{', '.join(ref_pool['complaint_no'].head(3).astype(str).tolist())} (Toplam {len(ref_pool)} benzer kayıt)"
+        conf_pct = (len(ref_pool[ref_pool["Şikâyet Doğruluğu"] == "Şikâyet Doğru"]) / len(ref_pool) * 100)
+        ref_records = ref_pool.to_dict("records")
+        ref_actions = pd.Series([map_engineering_action(r) for r in ref_records])
+        valid_act = ref_actions[~ref_actions.isin(["Cihaz İade Edilmedi", "Aksiyon Belirtilmemiş"])]
+        rec_action = valid_act.mode()[0] if not valid_act.empty else "Teknik Servis İncelemesi"
+        ref_parts = pd.Series([extract_damaged_part(r) for r in ref_records])
+        valid_prt = ref_parts[ref_parts != "Belirtilmemiş / Genel"]
+        rec_part = valid_prt.mode()[0] if not valid_prt.empty else "Motor / Mekanik Grup"
+    else:
+        sim_ms_default, conf_pct, rec_action, rec_part = "-", 0.0, map_engineering_action(d), extract_damaged_part(d)
+
+    ev_tr_default = "Ölüm" if "death" in event_type.lower() else ("Yaralanma" if "injury" in event_type.lower() else "Arıza")
+    mdr_req_default = "Evet" if (d.get("order_no") or ev_tr_default in ["Ölüm", "Yaralanma"]) else "Hayır"
+    dof_req_default = "Evet" if (len(exact_match_df) >= 10 and conf_pct >= 50) else "Hayır"
+    today_str, rec_date_str = date.today().strftime("%d.%m.%Y"), str(d.get("created_at") or "")[:10]
+    prod_default = clean_product if curr_model in clean_product.upper() else f"{clean_product} ({curr_model})"
+    user_full_name = str((user or {}).get("full_name") or "Kalite Sorumlusu")
+    c_no_str = str(d.get("complaint_no") or f"SK-{cid}")
+
+    with st.container(key=f"sd_card_t6_{key_prefix}_{cid}"):
+        hdr_col_l, hdr_col_r = st.columns([3.65, 1.15], gap="medium")
+        with hdr_col_l:
+            st.markdown(
+                '<div class="k360-sec-hdr-row" style="margin-bottom:2px;">'
+                '<span class="k360-sim-chart-t" style="font-size:1.08rem;">Raporlama — Müşteri Geri Bildirim ve Soruşturma Raporu</span>'
+                '<span class="k360-hover-info"><span class="k360-hover-icon">i</span>'
+                '<span class="k360-hover-tip"><strong class="tip-h">Rapor Oluşturma &amp; PDF Alma</strong>'
+                'Rapor alanları seçili şikâyetin ve benzer vakaların analiz sonuçlarıyla otomatik doldurulmuştur. '
+                'Sağdaki butonla doğrudan <b>PDF Raporunu</b> indirebilir veya aşağıdaki form alanlarını düzenleyip güncelleyebilirsiniz.'
+                '</span></span></div>'
+                '<div class="k360-sim-chart-s">Kayıt verileri ve teknik soruşturma bulgularından otomatik hazırlanan kurumsal PDF raporu</div>'
+                '<div class="k360-rp-meta-strip">'
+                f'<span class="k360-rp-chip">Kayıt No: <strong>{_detail_value(c_no_str)}</strong></span>'
+                f'<span class="k360-rp-chip">Model: <strong>{_detail_value(curr_model)}</strong></span>'
+                f'<span class="k360-rp-chip">Doğrulama: <strong>{_detail_value(curr_validity)}</strong></span>'
+                f'<span class="k360-rp-chip">Öncelik: <strong>{_detail_value(auto_prio)} ({p_rank:.1f}/100)</strong></span>'
+                f'<span class="k360-rp-chip" style="background:{nlp_meta["bg_hex"]};border-color:{nlp_meta["border_hex"]};color:{nlp_meta["text_hex"]};">'
+                f'NLP: <strong style="color:{nlp_meta["text_hex"]};">{nlp_meta["formatted"]} ({escape(nlp_meta["label"])})</strong></span>'
+                '</div>',
+                unsafe_allow_html=True,
+            )
+        with hdr_col_r:
+            top_pdf_slot = st.empty()
+
+    with st.form(f"fr66_form_{key_prefix}_{cid}"):
+        st.markdown('<div class="k360-rp-sec-title" style="margin-top:0;">1. Müşteri ve İletişim Bilgileri</div>', unsafe_allow_html=True)
+        c1_1, c1_2, c1_3 = st.columns(3)
+        f_cust_name = c1_1.text_input("Müşteri Adı", value=str(d.get("customer") or "FDA MAUDE Bildirimi"))
+        f_cust_code = c1_2.text_input("Müşteri Kodu", value=f"MK-{cid:04d}")
+        f_contact = c1_3.text_input("Geri Bildirimi İleten", value=str(d.get("contact") or "Klinik / Hastane Yetkilisi"))
+        c1_4, c1_5, c1_6 = st.columns(3)
+        f_phone = c1_4.text_input("Telefon No", value=str(d.get("phone") or "-"))
+        f_email = c1_5.text_input("E-mail", value=str(d.get("email") or "-"))
+        f_address = c1_6.text_input("Adres", value="Sağlık Kurumu / Klinik Saha Bildirimi")
+
+        st.markdown('<div class="k360-rp-sec-title">2. Ürün ve Geri Bildirim Tanımı</div>', unsafe_allow_html=True)
+        c2_1, c2_2, c2_3 = st.columns(3)
+        f_prod_class = c2_1.text_input("Ürün Kodu / Sınıfı", value=prod_default)
+        f_lot_serial = c2_2.text_input("Lot / Seri No (MDR No)", value=str(d.get("order_no") or "-"))
+        f_mfg_date = c2_3.text_input("Üretim Tarihi", value="Belirtilmemiş")
+        f_prob_def = st.text_area("Problem Açıklaması", value=disp_desc, height=90)
+        c3_1, c3_2, c3_3, c3_4 = st.columns(4)
+        f_ms_no = c3_1.text_input("Geri Bildirim No", value=c_no_str)
+        f_fb_channel = c3_2.selectbox("Geri Bildirim Şekli", ["Yazılı", "Sözlü", "Diğer"])
+        f_rec_date = c3_3.text_input("Alınma Tarihi", value=rec_date_str)
+        f_rec_by = c3_4.text_input("Alan Personel", value=user_full_name)
+
+        st.markdown('<div class="k360-rp-sec-title">3. Olay Türü ve MDR Değerlendirmesi</div>', unsafe_allow_html=True)
+        c4_1, c4_2, c4_3, c4_4 = st.columns(4)
+        ev_opts = ["Ölüm", "Yaralanma", "Arıza", "Diğer"]
+        f_ev_type = c4_1.selectbox("Olay Türü", ev_opts, index=ev_opts.index(ev_tr_default))
+        f_mdr_req = c4_2.selectbox("MDR Uygun mu?", ["Evet", "Hayır"], index=0 if mdr_req_default == "Evet" else 1)
+        f_mdr_country = c4_3.text_input("Ülke", value="ABD (FDA) / AB (MDR)")
+        f_mdr_num = c4_4.text_input("MDR No", value=str(d.get("order_no") or "-"))
+        c5_1, c5_2 = st.columns([3, 1])
+        f_mdr_exp = c5_1.text_area("MDR Açıklaması", value=f"Olay türü '{ev_tr_default}' ve NLP skoru {format_nlp_score(s_score)} olarak değerlendirilmiştir.", height=65)
+        f_mdr_person = c5_2.text_input("Değerlendiren", value=f"{user_full_name} - {today_str}")
+
+        st.markdown('<div class="k360-rp-sec-title">4. Şikâyetin Soruşturulması ve DÖF Kararı</div>', unsafe_allow_html=True)
+        c6_1, c6_2 = st.columns([1, 2])
+        f_has_sim = c6_1.selectbox("Benzer şikâyet?", ["Evet", "Hayır"], index=0 if has_sim_default == "Evet" else 1)
+        f_sim_ms_no = c6_2.text_input("Benzer MŞ No", value=sim_ms_default)
+        f_init_eval = st.text_area("İlk Değerlendirme", value=disp_plan, height=80)
+        f_prob_title = st.text_input("Problem Başlığı", value=f"{curr_model} Cihazda {curr_cause} ({rec_part})")
+        f_prob_inv = st.text_area("Soruşturma Detayı", value=f"Vaka '{curr_validity}' olarak sınıflandırılmıştır. Dinamik Öncelik: {auto_prio} ({p_rank}/100, NLP: {format_nlp_score(s_score)} - {p_reason}).", height=75)
+        c6_3, c6_4 = st.columns(2)
+        f_investigator = c6_3.text_input("Sorumlu", value=user_full_name)
+        f_inv_date = c6_4.text_input("Soruşturma Tarihi", value=today_str)
+        f_act_activity = st.text_area("Faaliyet / Aksiyon", value=f"Önerilen Aksiyon: {rec_action} ({rec_part}).", height=65)
+        c7_1, c7_2, c7_3, c7_4 = st.columns(4)
+        f_prev_dof = c7_1.selectbox("Önceki DÖF?", ["Evet", "Hayır"], index=0 if dof_req_default == "Evet" else 1)
+        f_prev_dof_no = c7_2.text_input("Önceki DÖF No", value=f"DÖF-2026-{curr_model}" if dof_req_default == "Evet" else "-")
+        f_dof_req = c7_3.selectbox("Yeni DÖF?", ["Evet", "Hayır"], index=0 if dof_req_default == "Evet" else 1)
+        f_new_dof_no = c7_4.text_input("Yeni DÖF No", value=f"DÖF-2026-{cid:04d}" if dof_req_default == "Evet" else "-")
+        f_dof_reason = st.text_input("Hayır ise açıklaması", value="-" if dof_req_default == "Evet" else "Tekil servis kapsamında çözümlenmiştir.")
+
+        st.markdown('<div class="k360-rp-sec-title">5. Kapatma ve Onay Bilgileri</div>', unsafe_allow_html=True)
+        c7_5, c7_6 = st.columns(2)
+        f_approver = c7_5.text_input("Onaylayan", value="Kalite Güvence Yöneticisi")
+        f_app_date = c7_6.text_input("Onay Tarihi", value=today_str)
+        f_closure_comm = st.text_area("Kapatma Yorumları", value=f"{c_no_str} kaydı '{curr_validity}' durumu ve '{rec_action}' aksiyonu ile kapatılmıştır.", height=65)
+        c8_1, c8_2, c8_3, c8_4 = st.columns(4)
+        f_closed_by = c8_1.text_input("Kapatan", value=user_full_name)
+        f_closure_date = c8_2.text_input("Kapatma Tarihi", value=today_str)
+        f_qm_manager = c8_3.text_input("KYS Müdürü", value="KYS Müdürü")
+        f_qm_date = c8_4.text_input("KYS Tarihi", value=today_str)
+        save_form_btn = st.form_submit_button("Rapor Bilgilerini Güncelle ve PDF Hazırla", type="primary", use_container_width=True)
+
+    form_payload = {
+        "report_date": today_str, "customer_name": f_cust_name, "customer_code": f_cust_code,
+        "contact_person": f_contact, "phone": f_phone, "email": f_email, "address": f_address,
+        "product_code_class": f_prod_class, "lot_serial_no": f_lot_serial, "mfg_date": f_mfg_date,
+        "problem_definition": f_prob_def, "ms_no": f_ms_no, "feedback_channel": f_fb_channel,
+        "received_date": f_rec_date, "received_by": f_rec_by, "event_type_tr": f_ev_type,
+        "mdr_required": f_mdr_req, "mdr_country": f_mdr_country, "mdr_number": f_mdr_num,
+        "mdr_explanation": f_mdr_exp, "mdr_person_date": f_mdr_person, "has_similar": f_has_sim,
+        "similar_ms_no": f_sim_ms_no, "initial_eval": f_init_eval, "problem_title": f_prob_title,
+        "problem_investigation": f_prob_inv, "investigator": f_investigator,
+        "investigation_date": f_inv_date, "action_activity": f_act_activity,
+        "prev_dof_opened": f_prev_dof, "prev_dof_no": f_prev_dof_no, "dof_required": f_dof_req,
+        "new_dof_no": f_new_dof_no, "dof_no_reason": f_dof_reason, "approver": f_approver,
+        "approval_date": f_app_date, "closure_comments": f_closure_comm, "closed_by": f_closed_by,
+        "closure_date": f_closure_date, "qm_manager": f_qm_manager, "qm_date": f_qm_date,
+    }
+    if save_form_btn:
+        st.success("Rapor bilgileri güncellendi. Güncel PDF raporunu indirebilirsiniz.")
+    try:
+        pdf_bytes = build_fr66_pdf(form_payload)
+        pdf_filename = f"Rapor_{c_no_str}.pdf"
+        top_pdf_slot.download_button(
+            f"PDF Raporu İndir ({c_no_str}.pdf)",
+            data=pdf_bytes,
+            file_name=pdf_filename,
+            mime="application/pdf",
+            type="primary",
+            use_container_width=True,
+            key=f"btn_dl_pdf_top_{key_prefix}_{cid}",
+        )
+        with st.container(key=f"sd_rp_bot_dl_{key_prefix}_{cid}"):
+            st.download_button(
+                f"PDF Raporu İndir ({c_no_str}.pdf)",
+                data=pdf_bytes,
+                file_name=pdf_filename,
+                mime="application/pdf",
+                type="primary",
+                key=f"btn_dl_pdf_bot_{key_prefix}_{cid}",
+            )
+    except Exception as e:
+        st.error(f"PDF hatası: {e}")
 
 
 def render(user):
@@ -1356,6 +1443,11 @@ def render(user):
         st.info("Şikâyet Listesi ekranından bir kayıt seçip detayını açabilirsiniz.")
         return
 
+    # Yeni bir şikâyet kaydı açıldığında varsayılan olarak Genel Bilgiler sekmesini göster
+    if st.session_state.get("_sd_last_cid") != int(cid):
+        st.session_state["_sd_last_cid"] = int(cid)
+        st.session_state["sd_active_tab"] = "genel"
+
     mark_email_complaint_viewed(cid)
     if int(cid) in email_complaint_states():
         st.success("Gmail üzerinden gelen şikâyet · Detay ekranı açıldı")
@@ -1392,30 +1484,39 @@ def render(user):
     curr_group = current_failure.group
     curr_validity = classify_validity(d)
 
-    all_data = _get_annotated_pool_cached(get_complaints_cache_token(), tuple(saved_models))
-    exact_match_df = same_model_df = same_cause_df = past_data = pd.DataFrame()
-    if not all_data.empty:
-        past_data = all_data[all_data["id"] != int(cid)]
-        if not past_data.empty:
-            same_model_df = past_data[past_data["Model_Kodu"] == curr_model]
-            same_cause_df = past_data[past_data["Hata_Nedeni"] == curr_cause]
-            exact_match_df = past_data[(past_data["Model_Kodu"] == curr_model) & (past_data["Hata_Nedeni"] == curr_cause)]
+    # Hızlı (Lazy) 7 Sekme Seçici — Yalnızca Aktif Sekme Çalıştırılır
+    tab_defs = [
+        ("genel", "Genel Bilgiler", ":material/home:"),
+        ("dogruluk", "Doğruluk Analizi", ":material/bar_chart:"),
+        ("iletisim", "İletişim Takibi", ":material/assignment_ind:"),
+        ("wf", "İş Akışı ve Takip", ":material/account_tree:"),
+        ("audit", "İşlem Geçmişi", ":material/settings:"),
+        ("benzerlik", "Tarihçe ve Benzerlik", ":material/sell:"),
+        ("rapor", "Raporlama", ":material/description:"),
+    ]
+    active_sd_tab = st.session_state.get("sd_active_tab", "genel")
+    if active_sd_tab not in {k for k, _, _ in tab_defs}:
+        active_sd_tab = "genel"
 
-    st.markdown(
-        f'<div class="k360-tab-right-badge"><span class="k360-sk-pill"><span class="{dot_cls}"></span>{_detail_value(d.get("complaint_no"))}</span></div>',
-        unsafe_allow_html=True,
-    )
-    t1, t2, t3, t_wf, t4, t5, t6 = st.tabs([
-        ":material/home: Genel Bilgiler",
-        ":material/bar_chart: Doğruluk Analizi",
-        ":material/assignment_ind: İletişim Takibi",
-        ":material/account_tree: İş Akışı ve Takip",
-        ":material/settings: İşlem Geçmişi",
-        ":material/sell: Tarihçe ve Benzerlik",
-        ":material/description: Raporlama (FR-66)",
-    ])
+    with st.container(key="k360_sd_tab_bar"):
+        t_cols = st.columns([1.05, 1.25, 1.15, 1.25, 1.10, 1.40, 0.92, 1.35], gap="small")
+        for col_ui, (t_key, t_lbl, t_ico) in zip(t_cols[:7], tab_defs):
+            if col_ui.button(
+                f"{t_ico} {t_lbl}",
+                key=f"btn_sd_tab_{t_key}",
+                type="primary" if active_sd_tab == t_key else "secondary",
+            ):
+                st.session_state["sd_active_tab"] = t_key
+                st.rerun()
+        t_cols[7].markdown(
+            f'<div class="k360-sd-tab-badge-cell"><span class="k360-sk-pill"><span class="{dot_cls}"></span>{_detail_value(d.get("complaint_no"))}</span></div>',
+            unsafe_allow_html=True,
+        )
 
-    with t1:
+    # =========================================================================
+    # SEKME 1: GENEL BİLGİLER
+    # =========================================================================
+    if active_sd_tab == "genel":
         raw_desc_only = str(d.get("description") or "")
         raw_plan_only = str(d.get("action_plan") or "")
         has_translation = bool(tr_desc_val or tr_plan_val)
@@ -1446,7 +1547,6 @@ def render(user):
             "Düşük": "dusuk",
         }.get(auto_prio, "orta")
 
-        # SVG İkonlar (Sayfa geçişlerinde devleşmeyi önlemek için açık width/height öznitelikli)
         svg_cube = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.3 7 12 12 20.7 7"/><line x1="12" y1="22" x2="12" y2="12"/></svg>'
         svg_doc = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>'
         svg_barcode = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 5v14M7 5v14M11 5v14M15 5v14M18 5v14M21 5v14"/></svg>'
@@ -1465,10 +1565,45 @@ def render(user):
         svg_bulb = '<svg width="16" height="16" viewBox="0 0 24 24" fill="#f59e0b"><path d="M9 21h6v-1H9v1zm3-19a7 7 0 0 0-4 12.74V17a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1v-2.26A7 7 0 0 0 12 2z"/></svg>'
         svg_mesh = '<svg class="k360-nlp-mesh" width="125" height="110" viewBox="0 0 140 120" fill="none"><g stroke="#4f46e5" stroke-width="1"><line x1="25" y1="85" x2="60" y2="45"/><line x1="60" y1="45" x2="105" y2="30"/><line x1="60" y1="45" x2="95" y2="75"/><line x1="25" y1="85" x2="70" y2="98"/><line x1="70" y1="98" x2="95" y2="75"/><line x1="95" y1="75" x2="128" y2="55"/><line x1="105" y1="30" x2="128" y2="55"/><line x1="70" y1="98" x2="122" y2="95"/><line x1="95" y1="75" x2="122" y2="95"/></g><g fill="#3b82f6"><circle cx="25" cy="85" r="3.5"/><circle cx="60" cy="45" r="4.5"/><circle cx="105" cy="30" r="4"/><circle cx="95" cy="75" r="4.5"/><circle cx="70" cy="98" r="3.5"/><circle cx="128" cy="55" r="3.5"/><circle cx="122" cy="95" r="4"/></g></svg>'
 
-        # --- ÜST SATIR: ÜRÜN & KAYIT BİLGİLERİ + OLAY & ÖNCELİK DEĞERLENDİRMESİ ---
+        nlp_meta = describe_nlp_score(s_score)
+        raw_reason_str = str(p_reason or "Standart teknik bildirim").strip()
+        reason_disp = (raw_reason_str[:1].upper() + raw_reason_str[1:]) if raw_reason_str else "Standart teknik bildirim"
+        p_delta = nlp_meta["priority_delta"]
+        if nlp_meta["score"] < -0.02:
+            nlp_contrib_html = (
+                f'<strong>Öncelik Katkısı:</strong> Şikâyet metninden elde edilen risk/şiddet ifadeleri, '
+                f'50 puanlık baz öncelik referansını <strong>+{abs(p_delta):.1f} puan</strong> artırmıştır '
+                f'({p_rank:.1f}/100 · {_detail_value(auto_prio)}).'
+            )
+        elif nlp_meta["score"] > 0.02:
+            nlp_contrib_html = (
+                f'<strong>Öncelik Katkısı:</strong> Şikâyet metnindeki koruyucu bağlam, '
+                f'50 puanlık baz öncelik referansını <strong>-{abs(p_delta):.1f} puan</strong> yumuşatmıştır '
+                f'({p_rank:.1f}/100 · {_detail_value(auto_prio)}).'
+            )
+        else:
+            nlp_contrib_html = (
+                f'<strong>Öncelik Katkısı:</strong> Şikâyet metnindeki ifadeler nötr dengededir; '
+                f'50 puanlık baz referansta ek sapma (<strong>0.0 puan</strong>) oluşturmamıştır '
+                f'({p_rank:.1f}/100 · {_detail_value(auto_prio)}).'
+            )
+
+        nlp_tip_html = (
+            '<span class="k360-hover-info k360-nlp-tip-right"><span class="k360-hover-icon">i</span>'
+            '<span class="k360-hover-tip">'
+            '<strong class="tip-h">NLP Skoru ve Öncelik Değerlendirmesine Katkısı</strong>'
+            '<b>Kaynak:</b> Şikâyet metni ve teknik bulgu ifadelerinin doğal dil işleme (NLP) motoruyla analizinden elde edilir.<br>'
+            '<b>Ölçek (-1 / 0 / +1):</b> <span style="color:#f87171;font-weight:700;">-1 Negatif</span> · '
+            '<span style="color:#cbd5e1;font-weight:700;">0 Nötr</span> · '
+            '<span style="color:#4ade80;font-weight:700;">+1 Pozitif</span><br>'
+            f'<b>Bu Kaydın Değeri:</b> <b>{nlp_meta["formatted"]}</b> ({escape(nlp_meta["label"])}) — {_detail_value(reason_disp)}<br>'
+            '<b>Önceliğe Etkisi:</b> Negatif risk ifadeleri öncelik puanını 50 baz referansından yukarı taşırken, koruyucu ifadeler (ör. hasta zararı yok, kullanım öncesi tespit) aşağı yönlü dengeler.<br>'
+            '<b>Önemli Not:</b> NLP skoru ile öncelik skoru birbirinden farklı kavramlardır. Pozitif NLP skoru şikâyetin önemsiz, negatif olması ise tek başına yüksek öncelikli olduğu anlamına gelmez.'
+            '</span></span>'
+        )
+
         top_grid_html = (
             '<div class="k360-v2-grid-top">'
-            # SOL KART
             '<section class="k360-v2-card soft-wave">'
             f'<div class="k360-pcard-hdr"><span class="k360-navy-circle">{svg_cube}</span>'
             '<div><h3 class="k360-hdr-t">Ürün ve Kayıt Bilgileri</h3><p class="k360-hdr-s">Şikâyete ait temel bilgiler</p></div></div>'
@@ -1477,7 +1612,6 @@ def render(user):
             f'<div class="k360-item-row"><span class="k360-ic-tile">{svg_doc}</span><div><div class="k360-item-lbl">Üretici Firma</div><div class="k360-item-val">{_detail_value(manufacturer)}</div></div></div>'
             f'<div class="k360-item-row"><span class="k360-ic-tile">{svg_barcode}</span><div><div class="k360-item-lbl">MDR Rapor No</div><div class="k360-item-val">{_detail_value(d.get("order_no"))}</div></div></div>'
             '</div></section>'
-            # SAĞ KART
             '<section class="k360-v2-card">'
             '<div class="k360-ecard-banner">'
             f'<div class="k360-ecard-hdr-l"><span class="k360-glass-ic">{svg_trend}</span>'
@@ -1501,17 +1635,27 @@ def render(user):
             f'<div><div class="k360-ring-meta-lbl">Öncelik Skoru</div><div class="k360-ring-meta-val">{p_rank:.1f} <span>/ 100</span></div></div>'
             '</div></div>'
             f'<div class="k360-bar-track"><div class="k360-bar-fill" style="width:{score_percent}%"></div></div>'
-            f'<div class="k360-nlp-foot"><span class="k360-nlp-chip">✦ NLP</span><span>{s_score:+.2f} · {_detail_value(p_reason)}</span></div>'
+            '<div class="k360-nlp-panel">'
+            '<div class="k360-nlp-top-row">'
+            '<div class="k360-nlp-main-left">'
+            f'<span class="k360-nlp-score-badge" style="background:{nlp_meta["bg_hex"]};color:{nlp_meta["text_hex"]};border:1px solid {nlp_meta["border_hex"]};">✦ NLP {nlp_meta["formatted"]}</span>'
+            f'<span class="k360-nlp-scale-tag" style="background:{nlp_meta["bg_hex"]};color:{nlp_meta["text_hex"]};border:1px solid {nlp_meta["border_hex"]};">{escape(nlp_meta["label"])}</span>'
+            f'<span class="k360-nlp-reason-txt">• {_detail_value(reason_disp)}</span>'
+            '</div>'
+            f'<div class="k360-nlp-src-wrap"><span class="k360-nlp-source-pill">Şikâyet metninden</span>{nlp_tip_html}</div>'
+            '</div>'
+            f'<div class="k360-nlp-explain-box">{nlp_contrib_html} <span style="color:#64748b;">NLP skoru şikâyet metnindeki dil/ifade yönelimini ölçer; öncelik skorundan ayrı bir ölçüttür.</span></div>'
+            '</div>'
             '</div></section>'
             '</div>'
         )
         st.markdown(top_grid_html, unsafe_allow_html=True)
 
-        # --- ALT SATIR: ARIZA SINIFLANDIRMASI + NLP ANALİZ SONUÇLARI ---
         failure_info = current_failure.to_record()
-        sentiment_lbl = "Negatif / Kritik" if s_score <= -0.40 else ("Negatif" if s_score < 0.0 else "Nötr / Dengeli")
-        sentiment_tag_cls = "rose" if s_score < 0.0 else "blue"
-        sentiment_ic_cls = "green" if s_score > -0.25 else "rose"
+        sentiment_lbl = f"{nlp_meta['formatted']} · {nlp_meta['label']}"
+        nlp_fam_to_cls = {"red": "rose", "gray": "gray", "green": "green"}
+        sentiment_tag_cls = nlp_fam_to_cls.get(nlp_meta["color_family"], "gray")
+        sentiment_ic_cls = sentiment_tag_cls
 
         topic_lbl = curr_group if curr_group != "Sınıflandırılamayan" else (str(d.get("category") or "Genel Bildirim"))
         if curr_validity == "Şikâyet Doğru":
@@ -1521,7 +1665,6 @@ def render(user):
         else:
             val_short, val_cls = "İncelemede", "blue"
 
-        # Dinamik Öne Çıkan NLP Bulguları (Gerçek Kayıt Verisinden)
         b_item1 = (
             f'İnceleme ve bildirim metinlerinde <b>"{_detail_value(curr_cause)}"</b> ({_detail_value(curr_group.lower())}) bulgusu tespit edildi.'
             if curr_cause != UNKNOWN_SUBTYPE
@@ -1547,7 +1690,6 @@ def render(user):
 
         bot_grid_html = (
             '<div class="k360-v2-grid-bot">'
-            # SOL ALT: ARIZA SINIFLANDIRMASI
             '<section class="k360-v2-card">'
             f'<div class="k360-fcard-hdr"><span class="k360-layer-ic">{svg_layers}</span>'
             '<div><h3 class="k360-hdr-t">Arıza Sınıflandırması</h3><p class="k360-hdr-s">Şikâyetin detaylı sınıflandırma bilgileri</p></div></div>'
@@ -1558,16 +1700,31 @@ def render(user):
             f'<div class="k360-frow"><span class="k360-frow-ic green">{svg_shield}</span><span class="k360-frow-lbl">Birincil Etiketin Kaynağı</span><span class="k360-frow-val">{_detail_value(current_failure.source)}</span></div>'
             f'<div class="k360-frow"><span class="k360-frow-ic amber">{svg_doc}</span><span class="k360-frow-lbl">Rapordaki Neden Açıklaması</span><span class="k360-frow-val">{_detail_value(cause_stmt_short)}</span></div>'
             '</div></section>'
-            # SAĞ ALT: NLP ANALİZ SONUÇLARI
             '<section class="k360-v2-card">'
             '<div class="k360-ncard-banner">'
+            '<div class="k360-ncard-banner-top">'
             f'<div class="k360-ecard-hdr-l"><span class="k360-ai-chip-ic">{svg_chip}</span>'
             '<div><h3 class="k360-ecard-t">NLP Analiz Sonuçları</h3><p class="k360-ecard-s">Şikâyet metni yapay zekâ ile analiz edildi</p></div></div>'
             '<span class="k360-done-pill">✓ Analiz Tamamlandı</span>'
             '</div>'
+            '<div class="k360-ncard-scale-box">'
+            '<div class="k360-nlp-top-row">'
+            '<div class="k360-nlp-main-left">'
+            f'<span class="k360-nlp-score-badge" style="background:{nlp_meta["bg_hex"]};color:{nlp_meta["text_hex"]};border:1px solid {nlp_meta["border_hex"]};">✦ NLP {nlp_meta["formatted"]}</span>'
+            f'<span class="k360-nlp-scale-tag" style="background:{nlp_meta["bg_hex"]};color:{nlp_meta["text_hex"]};border:1px solid {nlp_meta["border_hex"]};">{escape(nlp_meta["label"])}</span>'
+            f'<span class="k360-nlp-reason-txt">• {_detail_value(reason_disp)}</span>'
+            '</div>'
+            f'<div class="k360-nlp-src-wrap"><span class="k360-nlp-source-pill">Şikâyet metninden</span>{nlp_tip_html}</div>'
+            '</div>'
+            '<div class="k360-nlp-meter-wrap">'
+            f'<div class="k360-nlp-meter-track"><span class="k360-nlp-meter-zero"></span><span class="k360-nlp-meter-dot" style="left:{nlp_meta["scale_pct"]}%;background:{nlp_meta["hex"]};" title="NLP Skoru: {nlp_meta["formatted"]} ({escape(nlp_meta["label"])})"></span></div>'
+            '<div class="k360-nlp-meter-labels"><span style="color:#dc2626;">-1 Negatif</span><span style="color:#64748b;">0 Nötr</span><span style="color:#16a34a;">+1 Pozitif</span></div>'
+            '</div>'
+            '</div>'
+            '</div>'
             '<div class="k360-ncard-body">'
             '<div class="k360-nlp-triples">'
-            f'<div class="k360-ntile"><span class="k360-ntile-ic {sentiment_ic_cls}">{svg_face}</span><div style="min-width:0;"><div class="k360-ntile-lbl">Duygu Analizi</div><span class="k360-ntile-tag {sentiment_tag_cls}">{_detail_value(sentiment_lbl)}</span></div></div>'
+            f'<div class="k360-ntile"><span class="k360-ntile-ic {sentiment_ic_cls}">{svg_face}</span><div style="min-width:0;"><div class="k360-ntile-lbl">NLP Metin Skoru</div><span class="k360-ntile-tag {sentiment_tag_cls}" title="{_detail_value(sentiment_lbl)}">{_detail_value(sentiment_lbl)}</span></div></div>'
             f'<div class="k360-ntile"><span class="k360-ntile-ic blue">{svg_tag}</span><div style="min-width:0;"><div class="k360-ntile-lbl">Konu Kategorisi</div><span class="k360-ntile-tag blue" title="{_detail_value(topic_lbl)}">{_detail_value(topic_lbl)}</span></div></div>'
             f'<div class="k360-ntile"><span class="k360-ntile-ic {val_cls}">{svg_shield}</span><div style="min-width:0;"><div class="k360-ntile-lbl">Şikâyet Geçerliliği</div><span class="k360-ntile-tag {val_cls}">{_detail_value(val_short)}</span></div></div>'
             '</div>'
@@ -1600,7 +1757,6 @@ def render(user):
         if has_translation and tr_desc_val and tr_desc_val != raw_desc:
             with st.expander("Orijinal İngilizce Metni Göster (Event Description)"): st.caption(raw_desc)
 
-        # --- ÜRETİLEN ÇÖZÜM / ÜRETİCİ İNCELEMESİ VE EKLE/GÜNCELLE ALANI ---
         if st.session_state.get(f"report_saved_msg_{cid}"):
             st.success(st.session_state.pop(f"report_saved_msg_{cid}"))
 
@@ -1650,7 +1806,6 @@ def render(user):
         if has_translation and tr_plan_val and tr_plan_val != raw_plan:
             with st.expander("Orijinal İngilizce Metni Göster (Manufacturer Narrative)"): st.caption(raw_plan)
 
-        # --- YAŞAM DÖNGÜSÜ (DURUM / KÖK NEDEN / DOĞRULAMA) VE DÖF TAKİBİ ---
         if st.session_state.get(f"lifecycle_saved_msg_{cid}"):
             st.success(st.session_state.pop(f"lifecycle_saved_msg_{cid}"))
 
@@ -1728,7 +1883,10 @@ def render(user):
                             st.session_state[f"lifecycle_saved_msg_{cid}"] = "Yeni DÖF / aksiyon görevi eklendi."
                             st.rerun()
 
-    with t2:
+    # =========================================================================
+    # SEKME 2: DOĞRULUK ANALİZİ
+    # =========================================================================
+    elif active_sd_tab == "dogruluk":
         with st.container(key="sd_card_t2"):
             st.markdown(
                 '<div class="k360-sec-hdr-row">'
@@ -1779,7 +1937,10 @@ def render(user):
                     st.caption(re.sub(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]", "", st.session_state[f"cmp_analysis_method_{cid}"]).strip())
                 st.markdown(f'<div style="background-color:#eff6ff;border:1px solid #cfe1f8;border-left:4px solid #2563eb;padding:15px 18px;border-radius:12px;font-size:14.5px;color:#163256;line-height:1.6;">{st.session_state[f"cmp_analysis_{cid}"]}</div>', unsafe_allow_html=True)
 
-    with t3:
+    # =========================================================================
+    # SEKME 3: İLETİŞİM TAKİBİ
+    # =========================================================================
+    elif active_sd_tab == "iletisim":
         with st.container(key="sd_card_t3"):
             st.markdown(
                 '<div class="k360-sec-hdr-row">'
@@ -1812,7 +1973,10 @@ def render(user):
                     st.success("İletişim kaydı eklendi.")
                     st.rerun()
 
-    with t_wf:
+    # =========================================================================
+    # SEKME 4: İŞ AKIŞI VE TAKİP
+    # =========================================================================
+    elif active_sd_tab == "wf":
         if st.session_state.get(f"wf_saved_msg_{cid}"):
             st.success(st.session_state.pop(f"wf_saved_msg_{cid}"))
 
@@ -1834,7 +1998,6 @@ def render(user):
         wf_updated_disp = format_tr_datetime(wf["updated_at"]) if (wf_is_opened and wf.get("updated_at")) else format_tr_datetime(d.get("updated_at") or d.get("created_at"))
         short_complaint_summary = f"{clean_product} — {disp_desc[:150]}{'...' if len(disp_desc) > 150 else ''}"
 
-        # ÜST ÖZET KARTI (Şikâyet İş Akışı ve Takip)
         with st.container(key="sd_card_wf_summary"):
             state_badge = (
                 '<span class="k360-wf-state-pill active">● İş Akışı Aktif</span>'
@@ -1866,7 +2029,6 @@ def render(user):
                 unsafe_allow_html=True,
             )
 
-        # İŞ AKIŞI AÇMA KISMI VE GÜNCELLEME FORMU
         open_panel_key = f"wf_open_panel_{cid}"
         if open_panel_key not in st.session_state:
             st.session_state[open_panel_key] = False
@@ -1903,57 +2065,28 @@ def render(user):
                 )
 
                 default_rec_by = (wf.get("recorded_by") if wf_is_opened else "") or str((user or {}).get("full_name") or (user or {}).get("username") or "")
-                wf_in_recorder = st.text_input(
-                    "İşlemi Kaydeden Personel",
-                    value=default_rec_by,
-                    placeholder="Ad Soyad",
-                    key=f"wf_rec_{cid}_{ver}",
-                )
+                wf_in_recorder = st.text_input("İşlemi Kaydeden Personel", value=default_rec_by, placeholder="Ad Soyad", key=f"wf_rec_{cid}_{ver}")
 
                 wf_c1, wf_c2 = st.columns(2, gap="medium")
                 with wf_c1:
                     st_opts = list(STATUSES)
                     if wf_status not in st_opts:
                         st_opts = [wf_status] + st_opts
-                    wf_in_status = st.selectbox(
-                        "Şikâyet Durumu",
-                        options=st_opts,
-                        index=st_opts.index(wf_status),
-                        key=f"wf_status_{cid}_{ver}",
-                    )
+                    wf_in_status = st.selectbox("Şikâyet Durumu", options=st_opts, index=st_opts.index(wf_status), key=f"wf_status_{cid}_{ver}")
 
                     dept_opts = list(WORKFLOW_DEPARTMENTS)
                     if wf_dept not in dept_opts:
                         dept_opts = [wf_dept] + dept_opts
-                    wf_in_dept = st.selectbox(
-                        "Sorumlu Departman",
-                        options=dept_opts,
-                        index=dept_opts.index(wf_dept),
-                        key=f"wf_dept_{cid}_{ver}",
-                    )
+                    wf_in_dept = st.selectbox("Sorumlu Departman", options=dept_opts, index=dept_opts.index(wf_dept), key=f"wf_dept_{cid}_{ver}")
 
-                    wf_in_assignee = st.text_input(
-                        "Atanan Personel",
-                        value=wf_assignee,
-                        placeholder="Örn: Ahmet Yılmaz",
-                        key=f"wf_assignee_{cid}_{ver}",
-                    )
+                    wf_in_assignee = st.text_input("Atanan Personel", value=wf_assignee, placeholder="Örn: Ahmet Yılmaz", key=f"wf_assignee_{cid}_{ver}")
 
                 with wf_c2:
                     prio_opts = ["Düşük", "Orta", "Yüksek", "Kritik"]
                     prio_idx = prio_opts.index(wf_prio) if wf_prio in prio_opts else 1
-                    wf_in_prio = st.selectbox(
-                        "İşlem Önceliği",
-                        options=prio_opts,
-                        index=prio_idx,
-                        key=f"wf_prio_{cid}_{ver}",
-                    )
+                    wf_in_prio = st.selectbox("İşlem Önceliği", options=prio_opts, index=prio_idx, key=f"wf_prio_{cid}_{ver}")
 
-                    wf_use_due = st.checkbox(
-                        "Hedef tarih belirle",
-                        value=bool(wf_due_iso),
-                        key=f"wf_use_due_{cid}_{ver}",
-                    )
+                    wf_use_due = st.checkbox("Hedef tarih belirle", value=bool(wf_due_iso), key=f"wf_use_due_{cid}_{ver}")
 
                     default_due_obj = date.today()
                     if wf_due_iso:
@@ -1962,29 +2095,10 @@ def render(user):
                         except Exception:
                             default_due_obj = date.today()
 
-                    wf_in_due = st.date_input(
-                        "Hedef Tamamlanma Tarihi",
-                        value=default_due_obj,
-                        disabled=not wf_use_due,
-                        format="DD.MM.YYYY",
-                        key=f"wf_due_{cid}_{ver}",
-                    )
+                    wf_in_due = st.date_input("Hedef Tamamlanma Tarihi", value=default_due_obj, disabled=not wf_use_due, format="DD.MM.YYYY", key=f"wf_due_{cid}_{ver}")
 
-                wf_in_res = st.text_area(
-                    "Uygulanan Çözüm / İşlem Sonucu",
-                    value=(wf.get("resolution") if wf_is_opened else "") or "",
-                    height=95,
-                    placeholder="Henüz çözüm uygulanmadıysa boş bırak.",
-                    key=f"wf_res_{cid}_{ver}",
-                )
-
-                wf_in_note = st.text_area(
-                    "Yeni İşlem Notu",
-                    value="",
-                    height=95,
-                    placeholder="Örn: Teknik inceleme planlandı.",
-                    key=f"wf_note_{cid}_{ver}",
-                )
+                wf_in_res = st.text_area("Uygulanan Çözüm / İşlem Sonucu", value=(wf.get("resolution") if wf_is_opened else "") or "", height=95, placeholder="Henüz çözüm uygulanmadıysa boş bırak.", key=f"wf_res_{cid}_{ver}")
+                wf_in_note = st.text_area("Yeni İşlem Notu", value="", height=95, placeholder="Örn: Teknik inceleme planlandı.", key=f"wf_note_{cid}_{ver}")
 
                 if not wf_is_opened:
                     sb_c1, sb_c2 = st.columns([3.5, 1.0])
@@ -2021,7 +2135,10 @@ def render(user):
                     )
                     st.rerun()
 
-    with t4:
+    # =========================================================================
+    # SEKME 5: İŞLEM GEÇMİŞİ
+    # =========================================================================
+    elif active_sd_tab == "audit":
         with st.container(key="sd_card_t4"):
             st.markdown(
                 '<div class="k360-sec-hdr-row">'
@@ -2044,7 +2161,11 @@ def render(user):
             else:
                 st.info("Bu kayıt için henüz işlem geçmişi bulunmuyor.")
 
-    with t5:
+    # =========================================================================
+    # SEKME 6: TARİHÇE VE BENZERLİK (YALNIZCA BU SEKMİYE GEÇİNCE YÜKLENİR)
+    # =========================================================================
+    elif active_sd_tab == "benzerlik":
+        past_data, same_model_df, same_cause_df, exact_match_df = _load_similarity_pools(cid, curr_model, curr_cause, saved_models)
         if not past_data.empty:
             curr_fail_rec = current_failure.to_record()
             curr_extra_str = str(curr_fail_rec.get("Ek Bulgular") or "Yok")
@@ -2092,7 +2213,6 @@ def render(user):
             )
             st.markdown(dna_html, unsafe_allow_html=True)
 
-            # Göz yormayan 3'lü kapsam kart-butonları
             scope_state_key = f"sim_scope_mode_{cid}"
             if scope_state_key not in st.session_state:
                 st.session_state[scope_state_key] = "exact" if exact_cnt > 0 else ("model" if model_cnt > 0 else "cause")
@@ -2127,12 +2247,9 @@ def render(user):
                 similar_pool["Benzerlik_Skoru"] = compute_similarity_scores(
                     similar_pool, d, curr_model, curr_group, curr_cause, auto_prio, curr_validity
                 )
-                similar_pool["Mühendislik_Aksiyonu"] = [
-                    map_engineering_action(r) for r in similar_pool.to_dict("records")
-                ]
-                similar_pool["Hasarlı_Alt_Bileşen"] = [
-                    extract_damaged_part(r) for r in similar_pool.to_dict("records")
-                ]
+                pool_recs = similar_pool.to_dict("records")
+                similar_pool["Mühendislik_Aksiyonu"] = [map_engineering_action(r) for r in pool_recs]
+                similar_pool["Hasarlı_Alt_Bileşen"] = [extract_damaged_part(r) for r in pool_recs]
 
                 pool_len = len(similar_pool)
                 pool_share = (pool_len / max(1, len(past_data))) * 100.0
@@ -2192,7 +2309,6 @@ def render(user):
                 )
                 st.markdown(decision_html, unsafe_allow_html=True)
 
-                # --- BENZER KAYITLAR TABLOSU + AÇILIR YAN YANA KIYASLAMA (DIFF) PANELİ ---
                 similar_sorted = similar_pool.sort_values(by=["Benzerlik_Skoru", "id"], ascending=[False, False]).head(100).copy()
                 similar_sorted["Kayıt Tarihi"] = similar_sorted["created_at"].astype(str).str.slice(0, 10)
                 similar_sorted["Gösterilen_Metin"] = [
@@ -2281,31 +2397,16 @@ def render(user):
                     all_shared_toks = sorted(list((shared_desc_toks | shared_plan_toks)))[:8]
 
                     same_tags, diff_tags = [], []
-                    if curr_model == cand_model:
-                        same_tags.append(f"Model: {curr_model}")
-                    else:
-                        diff_tags.append(f"Model: {curr_model} ↔ {cand_model}")
-
-                    if curr_group == cand_group:
-                        same_tags.append(f"Grup: {curr_group}")
-                    else:
-                        diff_tags.append(f"Grup: {curr_group} ↔ {cand_group}")
-
-                    if curr_cause == cand_cause:
-                        same_tags.append(f"Alt Arıza: {curr_cause}")
-                    else:
-                        diff_tags.append(f"Alt Arıza: {curr_cause} ↔ {cand_cause}")
-
-                    if curr_part_ref == cand_part:
-                        same_tags.append(f"Parça: {curr_part_ref}")
-                    else:
-                        diff_tags.append(f"Parça: {curr_part_ref} ↔ {cand_part}")
-
-                    if curr_validity == cand_val:
-                        same_tags.append(f"Doğruluk: {curr_validity}")
-                    else:
-                        diff_tags.append(f"Doğruluk: {curr_validity} ↔ {cand_val}")
-
+                    if curr_model == cand_model: same_tags.append(f"Model: {curr_model}")
+                    else: diff_tags.append(f"Model: {curr_model} ↔ {cand_model}")
+                    if curr_group == cand_group: same_tags.append(f"Grup: {curr_group}")
+                    else: diff_tags.append(f"Grup: {curr_group} ↔ {cand_group}")
+                    if curr_cause == cand_cause: same_tags.append(f"Alt Arıza: {curr_cause}")
+                    else: diff_tags.append(f"Alt Arıza: {curr_cause} ↔ {cand_cause}")
+                    if curr_part_ref == cand_part: same_tags.append(f"Parça: {curr_part_ref}")
+                    else: diff_tags.append(f"Parça: {curr_part_ref} ↔ {cand_part}")
+                    if curr_validity == cand_val: same_tags.append(f"Doğruluk: {curr_validity}")
+                    else: diff_tags.append(f"Doğruluk: {curr_validity} ↔ {cand_val}")
                     for tok in all_shared_toks[:4]:
                         same_tags.append(f'Ortak Terim: "{tok}"')
 
@@ -2464,7 +2565,6 @@ def render(user):
                     with diff_col:
                         _render_diff_drawer(int(active_cmp_id))
 
-                # --- GÖZ YORMAYAN MODERN ANALİTİK GRAFİKLER ---
                 ch_row1_l, ch_row1_r = st.columns([1.35, 1.0])
                 with ch_row1_l:
                     with st.container(key="sd_card_ch1"):
@@ -2555,83 +2655,15 @@ def render(user):
         else:
             st.info("Karşılaştırma yapılabilecek geçmiş şikâyet verisi henüz bulunmuyor.")
 
-    with t6:
-        with st.container(key="sd_card_t6"):
-            st.markdown(
-                '<div class="k360-sec-hdr-row" style="margin-bottom:2px;">'
-                '<span class="k360-sim-chart-t" style="font-size:1.08rem;">FR-66R(06)-TR Müşteri Geri Bildirim ve Soruşturma Raporu</span>'
-                '<span class="k360-hover-info"><span class="k360-hover-icon">i</span>'
-                '<span class="k360-hover-tip"><strong class="tip-h">Otomatik Form Doldurma &amp; PDF Çıktısı</strong>'
-                'Form alanları bu şikâyetin ve benzer vakaların analiz sonuçlarıyla otomatik doldurulmuştur. Gerekli düzenlemeleri yapıp en alttaki butonla kurumsal <b>PDF Raporunu</b> indirebilirsiniz.'
-                '</span></span></div>',
-                unsafe_allow_html=True,
-            )
-        ref_pool = exact_match_df if not exact_match_df.empty else same_model_df
-        has_sim_default = "Evet" if not ref_pool.empty else "Hayır"
-        if not ref_pool.empty:
-            sim_ms_default = f"{', '.join(ref_pool['complaint_no'].head(3).astype(str).tolist())} (Toplam {len(ref_pool)} benzer kayıt)"
-            conf_pct = (len(ref_pool[ref_pool["Şikâyet Doğruluğu"] == "Şikâyet Doğru"]) / len(ref_pool) * 100)
-            ref_actions = ref_pool.apply(map_engineering_action, axis=1)
-            valid_act = ref_actions[~ref_actions.isin(["Cihaz İade Edilmedi", "Aksiyon Belirtilmemiş"])]
-            rec_action = valid_act.mode()[0] if not valid_act.empty else "Teknik Servis İncelemesi"
-            ref_parts = ref_pool.apply(extract_damaged_part, axis=1)
-            valid_prt = ref_parts[ref_parts != "Belirtilmemiş / Genel"]
-            rec_part = valid_prt.mode()[0] if not valid_prt.empty else "Motor / Mekanik Grup"
-        else:
-            sim_ms_default, conf_pct, rec_action, rec_part = "-", 0.0, map_engineering_action(d), extract_damaged_part(d)
-
-        ev_tr_default = "Ölüm" if "death" in event_type.lower() else ("Yaralanma" if "injury" in event_type.lower() else "Arıza")
-        mdr_req_default = "Evet" if (d.get("order_no") or ev_tr_default in ["Ölüm", "Yaralanma"]) else "Hayır"
-        dof_req_default = "Evet" if (len(exact_match_df) >= 10 and conf_pct >= 50) else "Hayır"
-        today_str, rec_date_str = date.today().strftime("%d.%m.%Y"), str(d.get("created_at") or "")[:10]
-
-        prod_default = clean_product if curr_model in clean_product.upper() else f"{clean_product} ({curr_model})"
-
-        with st.form(f"fr66_form_{cid}"):
-            c1_1, c1_2, c1_3 = st.columns(3)
-            f_cust_name = c1_1.text_input("Müşteri Adı", value=str(d.get("customer") or "FDA MAUDE Bildirimi"))
-            f_cust_code = c1_2.text_input("Müşteri Kodu", value=f"MK-{int(cid):04d}")
-            f_contact = c1_3.text_input("Geri Bildirimi İleten", value=str(d.get("contact") or "Klinik / Hastane Yetkilisi"))
-            c1_4, c1_5, c1_6 = st.columns(3)
-            f_phone, f_email, f_address = c1_4.text_input("Telefon No", value=str(d.get("phone") or "-")), c1_5.text_input("E-mail", value=str(d.get("email") or "-")), c1_6.text_input("Adres", value="Sağlık Kurumu / Klinik Saha Bildirimi")
-            c2_1, c2_2, c2_3 = st.columns(3)
-            f_prod_class, f_lot_serial, f_mfg_date = c2_1.text_input("Ürün Kodu / Sınıfı", value=prod_default), c2_2.text_input("Lot / Seri No (MDR No)", value=str(d.get("order_no") or "-")), c2_3.text_input("Üretim Tarihi", value="Belirtilmemiş")
-            f_prob_def = st.text_area("Problem Açıklaması", value=disp_desc, height=90)
-            c3_1, c3_2, c3_3, c3_4 = st.columns(4)
-            f_ms_no, f_fb_channel, f_rec_date, f_rec_by = c3_1.text_input("Geri Bildirim No", value=str(d.get("complaint_no"))), c3_2.selectbox("Şekli", ["Yazılı", "Sözlü", "Diğer"]), c3_3.text_input("Alınma Tarihi", value=rec_date_str), c3_4.text_input("Alan Personel", value=str(user.get("full_name")))
-            c4_1, c4_2, c4_3, c4_4 = st.columns(4)
-            ev_opts = ["Ölüm", "Yaralanma", "Arıza", "Diğer"]
-            f_ev_type, f_mdr_req, f_mdr_country, f_mdr_num = c4_1.selectbox("Olay Türü", ev_opts, index=ev_opts.index(ev_tr_default)), c4_2.selectbox("MDR Uygun mu?", ["Evet", "Hayır"], index=0 if mdr_req_default=="Evet" else 1), c4_3.text_input("Ülke", value="ABD (FDA) / AB (MDR)"), c4_4.text_input("MDR No", value=str(d.get("order_no") or "-"))
-            c5_1, c5_2 = st.columns([3, 1])
-            f_mdr_exp, f_mdr_person = c5_1.text_area("MDR Açıklaması", value=f"Olay türü '{ev_tr_default}' ve NLP skoru {s_score:+.2f} olarak değerlendirilmiştir.", height=65), c5_2.text_input("Değerlendiren", value=f"{user.get('full_name')} - {today_str}")
-            c6_1, c6_2 = st.columns([1, 2])
-            f_has_sim, f_sim_ms_no = c6_1.selectbox("Benzer şikâyet?", ["Evet", "Hayır"], index=0 if has_sim_default=="Evet" else 1), c6_2.text_input("Benzer MŞ No", value=sim_ms_default)
-            f_init_eval = st.text_area("İlk Değerlendirme", value=disp_plan, height=80)
-            f_prob_title = st.text_input("Problem Başlığı", value=f"{curr_model} Cihazda {curr_cause} ({rec_part})")
-            f_prob_inv = st.text_area("Soruşturma Detayı", value=f"Vaka '{curr_validity}' olarak sınıflandırılmıştır. Dinamik Öncelik: {auto_prio} ({p_rank}/100, NLP: {s_score:+.2f} - {p_reason}).", height=75)
-            c6_3, c6_4 = st.columns(2)
-            f_investigator, f_inv_date = c6_3.text_input("Sorumlu", value=str(user.get("full_name"))), c6_4.text_input("Soruşturma Tarihi", value=today_str)
-            f_act_activity = st.text_area("Faaliyet / Aksiyon", value=f"Önerilen Aksiyon: {rec_action} ({rec_part}).", height=65)
-            c7_1, c7_2, c7_3, c7_4 = st.columns(4)
-            f_prev_dof, f_prev_dof_no, f_dof_req, f_new_dof_no = c7_1.selectbox("Önceki DÖF?", ["Evet", "Hayır"], index=0 if dof_req_default=="Evet" else 1), c7_2.text_input("Önceki DÖF No", value=f"DÖF-2026-{curr_model}" if dof_req_default=="Evet" else "-"), c7_3.selectbox("Yeni DÖF?", ["Evet", "Hayır"], index=0 if dof_req_default=="Evet" else 1), c7_4.text_input("Yeni DÖF No", value=f"DÖF-2026-{int(cid):04d}" if dof_req_default=="Evet" else "-")
-            f_dof_reason = st.text_input("Hayır ise açıklaması", value="-" if dof_req_default=="Evet" else "Tekil servis kapsamında çözümlenmiştir.")
-            c7_5, c7_6 = st.columns(2)
-            f_approver, f_app_date = c7_5.text_input("Onaylayan", value="Kalite Güvence Yöneticisi"), c7_6.text_input("Onay Tarihi", value=today_str)
-            f_closure_comm = st.text_area("Kapatma Yorumları", value=f"{d.get('complaint_no')} kaydı '{curr_validity}' durumu ve '{rec_action}' aksiyonu ile kapatılmıştır.", height=65)
-            c8_1, c8_2, c8_3, c8_4 = st.columns(4)
-            f_closed_by, f_closure_date, f_qm_manager, f_qm_date = c8_1.text_input("Kapatan", value=str(user.get("full_name"))), c8_2.text_input("Kapatma Tarihi", value=today_str), c8_3.text_input("KYS Müdürü", value="KYS Müdürü"), c8_4.text_input("KYS Tarihi", value=today_str)
-            save_form_btn = st.form_submit_button("Rapor Bilgilerini Onayla ve PDF Oluştur", type="primary", use_container_width=True)
-
-        form_payload = {
-            "report_date":today_str,"customer_name":f_cust_name,"customer_code":f_cust_code,"contact_person":f_contact,"phone":f_phone,"email":f_email,"address":f_address,
-            "product_code_class":f_prod_class,"lot_serial_no":f_lot_serial,"mfg_date":f_mfg_date,"problem_definition":f_prob_def,"ms_no":f_ms_no,"feedback_channel":f_fb_channel,
-            "received_date":f_rec_date,"received_by":f_rec_by,"event_type_tr":f_ev_type,"mdr_required":f_mdr_req,"mdr_country":f_mdr_country,"mdr_number":f_mdr_num,
-            "mdr_explanation":f_mdr_exp,"mdr_person_date":f_mdr_person,"has_similar":f_has_sim,"similar_ms_no":f_sim_ms_no,"initial_eval":f_init_eval,"problem_title":f_prob_title,
-            "problem_investigation":f_prob_inv,"investigator":f_investigator,"investigation_date":f_inv_date,"action_activity":f_act_activity,"prev_dof_opened":f_prev_dof,
-            "prev_dof_no":f_prev_dof_no,"dof_required":f_dof_req,"new_dof_no":f_new_dof_no,"dof_no_reason":f_dof_reason,"approver":f_approver,"approval_date":f_app_date,
-            "closure_comments":f_closure_comm,"closed_by":f_closed_by,"closure_date":f_closure_date,"qm_manager":f_qm_manager,"qm_date":f_qm_date
-        }
-        if save_form_btn: st.success("FR-66 Rapor verileri güncellendi!")
-        try:
-            st.download_button(f"FR-66 Raporunu PDF İndir ({d['complaint_no']}.pdf)", data=build_fr66_pdf(form_payload), file_name=f"FR-66_{d['complaint_no']}.pdf", mime="application/pdf", type="primary", use_container_width=True)
-        except Exception as e: st.error(f"PDF hatası: {e}")
+    # =========================================================================
+    # SEKME 7: RAPORLAMA (YALNIZCA BU SEKMİYE GEÇİNCE YÜKLENİR)
+    # =========================================================================
+    elif active_sd_tab == "rapor":
+        _, same_model_df, _, exact_match_df = _load_similarity_pools(cid, curr_model, curr_cause, saved_models)
+        render_complaint_reporting_panel(
+            d=d,
+            user=user,
+            exact_match_df=exact_match_df,
+            same_model_df=same_model_df,
+            key_prefix="detail",
+        )

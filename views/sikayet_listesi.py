@@ -14,6 +14,8 @@ from utils import _classify_validity_cached
 from services.ai_service import is_translation_enabled, ensure_translation_columns
 from model_registry import get_model_numbers, resolve_record_model
 
+_TR_COLS_READY = False
+
 
 @st.cache_data(ttl=180, show_spinner=False)
 def _build_excel_bytes(df_export: pd.DataFrame) -> bytes:
@@ -24,21 +26,70 @@ def _build_excel_bytes(df_export: pd.DataFrame) -> bytes:
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def _prepare_list_df_cached(token, all_models_tuple):
+def _prepare_list_df_cached(token, all_models_tuple, tr_active: bool):
     df = complaints()
     if df.empty:
         return df
-    plans = df["action_plan"].fillna("").astype(str).tolist() if "action_plan" in df.columns else [""] * len(df)
-    fnds = df["findings"].fillna("").astype(str).tolist() if "findings" in df.columns else [""] * len(df)
-    mvals = df["validity"].fillna("").astype(str).tolist() if "validity" in df.columns else [""] * len(df)
+    n = len(df)
+    plans = df["action_plan"].fillna("").astype(str).tolist() if "action_plan" in df.columns else [""] * n
+    tr_plans = df["tr_action_plan"].fillna("").astype(str).tolist() if "tr_action_plan" in df.columns else [""] * n
+    fnds = df["findings"].fillna("").astype(str).tolist() if "findings" in df.columns else [""] * n
+    mvals = df["validity"].fillna("").astype(str).tolist() if "validity" in df.columns else [""] * n
     df["Şikâyet Doğruluğu"] = [_classify_validity_cached(p, f, mv) for p, f, mv in zip(plans, fnds, mvals)]
     df = annotate_failures(df)
     df["Hata Kategorisi"] = df["Alt Arıza Türü"]
-    prods = df["product"].fillna("").astype(str).tolist() if "product" in df.columns else [""] * len(df)
-    descs = df["description"].fillna("").astype(str).tolist() if "description" in df.columns else [""] * len(df)
-    df["Model Grubu"] = [
+
+    prods = df["product"].fillna("").astype(str).tolist() if "product" in df.columns else [""] * n
+    descs = df["description"].fillna("").astype(str).tolist() if "description" in df.columns else [""] * n
+    tr_descs = df["tr_description"].fillna("").astype(str).tolist() if "tr_description" in df.columns else [""] * n
+    atypes = df["action_type"].fillna("").astype(str).tolist() if "action_type" in df.columns else [""] * n
+    reqs = df["requested"].fillna("").astype(str).tolist() if "requested" in df.columns else [""] * n
+    custs = df["customer"].fillna("").astype(str).tolist() if "customer" in df.columns else [""] * n
+    cnos = df["complaint_no"].fillna("").astype(str).tolist() if "complaint_no" in df.columns else [""] * n
+    ords = df["order_no"].fillna("").astype(str).tolist() if "order_no" in df.columns else [""] * n
+    rcs = df["root_cause"].fillna("").astype(str).tolist() if "root_cause" in df.columns else [""] * n
+
+    model_groups = [
         resolve_record_model({"product": pr, "findings": fn, "description": ds}, all_models_tuple)
         for pr, fn, ds in zip(prods, fnds, descs)
+    ]
+    df["Model Grubu"] = model_groups
+    df["ID"] = df["id"]
+    df["Şikâyet No"] = df["complaint_no"]
+    df["Kayıt Tarihi"] = df["created_at"].astype(str).str.slice(0, 10)
+    df["Ürün"] = model_groups
+
+    if tr_active:
+        df["Müşteri Şikâyeti"] = [
+            td.strip() if td.strip() else (ds.strip() or "-")
+            for td, ds in zip(tr_descs, descs)
+        ]
+    else:
+        df["Müşteri Şikâyeti"] = [ds if ds else "-" for ds in descs]
+
+    solutions = []
+    for pl, tpl, at, rq in zip(plans, tr_plans, atypes, reqs):
+        p_txt = tpl.strip() if (tr_active and tpl.strip()) else pl.strip()
+        a_txt = at.strip()
+        if p_txt:
+            solutions.append(f"{a_txt}: {p_txt}" if a_txt else p_txt)
+        elif a_txt:
+            solutions.append(a_txt)
+        elif rq.strip():
+            solutions.append(rq.strip())
+        else:
+            solutions.append("Teknik servis incelemesi / Çözüm bekleniyor")
+    df["Üretilen Çözüm"] = solutions
+
+    # Tek sütunlu hızlı arama indeksi (tüm tabloyu her aramada str'ye çevirmek yerine)
+    df["_search_blob"] = [
+        f"{cno} {cu} {pr} {mg} {od} {ds} {td} {pl} {tp} {fn} {rc} {ag} {aa} {vl}".lower()
+        for cno, cu, pr, mg, od, ds, td, pl, tp, fn, rc, ag, aa, vl in zip(
+            cnos, custs, prods, model_groups, ords, descs, tr_descs, plans, tr_plans, fnds, rcs,
+            df["Arıza Grubu"].astype(str).tolist(),
+            df["Alt Arıza Türü"].astype(str).tolist(),
+            df["Şikâyet Doğruluğu"].astype(str).tolist(),
+        )
     ]
     return df
 
@@ -48,7 +99,10 @@ def _svg_data_uri(svg_str: str) -> str:
 
 
 def render():
-    ensure_translation_columns()
+    global _TR_COLS_READY
+    if not _TR_COLS_READY:
+        ensure_translation_columns()
+        _TR_COLS_READY = True
 
     search_svg = _svg_data_uri(
         "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#3b5984' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round'>"
@@ -74,7 +128,7 @@ def render():
     )
 
     css = f"""<style>
-        /* Şikâyet Listesi sayfa arka planı (yumuşak kurumsal buz-mavisi dalga) */
+        /* Şikâyet Listesi sayfa arka planı */
         [data-testid="stAppViewContainer"]:has(.sl-page-root) {{
             background:
                 radial-gradient(ellipse 68% 48% at 88% 4%, rgba(203, 224, 252, 0.55) 0%, rgba(230, 241, 254, 0.25) 52%, transparent 78%),
@@ -105,10 +159,7 @@ def render():
             justify-content: center;
             color: #ffffff;
         }}
-        .sl-header-badge svg {{
-            width: 28px;
-            height: 28px;
-        }}
+        .sl-header-badge svg {{ width: 28px; height: 28px; }}
         .sl-header-title {{
             font-size: 1.9rem !important;
             font-weight: 800 !important;
@@ -144,12 +195,7 @@ def render():
             margin-bottom: 6px;
             line-height: 1.2;
         }}
-        .sl-fld-lbl svg {{
-            width: 16px;
-            height: 16px;
-            flex: 0 0 16px;
-            color: #2563eb;
-        }}
+        .sl-fld-lbl svg {{ width: 16px; height: 16px; flex: 0 0 16px; color: #2563eb; }}
         .st-key-sl_filter_card [data-testid="stTextInput"] [data-baseweb="input"],
         .st-key-sl_filter_card [data-testid="stSelectbox"] [data-baseweb="select"] > div {{
             background-color: #f3f7fd !important;
@@ -209,25 +255,13 @@ def render():
             min-height: 40px;
         }}
         .sl-toolbar-info .sl-info-dot {{
-            width: 20px;
-            height: 20px;
-            flex: 0 0 20px;
-            border-radius: 50%;
-            background: #2563eb;
-            color: #ffffff;
-            display: inline-flex;
-            align-items: center;
-            justify-content: center;
-            font-size: 12px;
-            font-weight: 800;
-            font-family: Georgia, serif;
+            width: 20px; height: 20px; flex: 0 0 20px; border-radius: 50%;
+            background: #2563eb; color: #ffffff;
+            display: inline-flex; align-items: center; justify-content: center;
+            font-size: 12px; font-weight: 800; font-family: Georgia, serif;
         }}
-        .sl-toolbar-info.del-active {{
-            color: #b91c1c;
-        }}
-        .sl-toolbar-info.del-active .sl-info-dot {{
-            background: #dc2626;
-        }}
+        .sl-toolbar-info.del-active {{ color: #b91c1c; }}
+        .sl-toolbar-info.del-active .sl-info-dot {{ background: #dc2626; }}
 
         .st-key-sl_toggle_wrap {{
             display: flex;
@@ -243,8 +277,9 @@ def render():
             color: #162f54 !important;
         }}
 
-        /* Yeşil Çerçeveli Excel Butonu */
-        .st-key-sl_excel_btn_wrap [data-testid="stDownloadButton"] button {{
+        /* Yeşil Çerçeveli Excel Butonu (Hazırla ve İndir — Birebir Aynı Tasarım) */
+        .st-key-sl_excel_btn_wrap [data-testid="stDownloadButton"] button,
+        .st-key-sl_excel_btn_wrap .stButton > button {{
             border: 1.5px solid #22a05b !important;
             background: #f6fef9 !important;
             color: #137940 !important;
@@ -254,12 +289,14 @@ def render():
             box-shadow: 0 2px 8px rgba(22, 163, 74, 0.08) !important;
             transition: all 0.16s ease !important;
         }}
-        .st-key-sl_excel_btn_wrap [data-testid="stDownloadButton"] button:hover {{
+        .st-key-sl_excel_btn_wrap [data-testid="stDownloadButton"] button:hover,
+        .st-key-sl_excel_btn_wrap .stButton > button:hover {{
             background: #ebfdf2 !important;
             border-color: #15803d !important;
             box-shadow: 0 4px 12px rgba(22, 163, 74, 0.16) !important;
         }}
-        .st-key-sl_excel_btn_wrap [data-testid="stDownloadButton"] button p {{
+        .st-key-sl_excel_btn_wrap [data-testid="stDownloadButton"] button p,
+        .st-key-sl_excel_btn_wrap .stButton > button p {{
             color: #137940 !important;
             font-weight: 700 !important;
             font-size: 13.5px !important;
@@ -268,7 +305,8 @@ def render():
             gap: 8px !important;
             margin: 0 !important;
         }}
-        .st-key-sl_excel_btn_wrap [data-testid="stDownloadButton"] button p::before {{
+        .st-key-sl_excel_btn_wrap [data-testid="stDownloadButton"] button p::before,
+        .st-key-sl_excel_btn_wrap .stButton > button p::before {{
             content: "";
             display: inline-block;
             width: 18px;
@@ -279,7 +317,7 @@ def render():
             background-position: center;
         }}
 
-        /* KART 2: Tablo Kartı (Aşağı Kaydırılabilir) */
+        /* KART 2: Tablo Kartı */
         .st-key-sl_table_card {{
             background: #ffffff !important;
             border: 1px solid #dbe7f7 !important;
@@ -307,16 +345,21 @@ def render():
             display: flex;
             align-items: center;
             justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 6px 12px;
             padding: 8px 4px 2px 4px;
             font-size: 12.8px;
             font-weight: 600;
             color: #284369;
         }}
-        .sl-table-scroll-hint {{
-            font-size: 12px;
-            font-weight: 500;
-            color: #647b9c;
+        @media (max-width: 1180px) {{
+            .st-key-sl_toggle_wrap {{
+                border-right: none;
+                justify-content: flex-start;
+                padding-right: 0;
+            }}
         }}
+        .sl-table-scroll-hint {{ font-size: 12px; font-weight: 500; color: #647b9c; }}
 
         /* KART 3: Şikâyet Kaydı Silme Kartı */
         .st-key-sl_delete_card {{
@@ -326,45 +369,17 @@ def render():
             padding: 20px 24px 18px 24px !important;
             box-shadow: 0 10px 28px rgba(15, 52, 108, 0.055) !important;
         }}
-        .sl-del-hdr {{
-            display: flex;
-            align-items: flex-start;
-            gap: 14px;
-            margin-bottom: 12px;
-        }}
+        .sl-del-hdr {{ display: flex; align-items: flex-start; gap: 14px; margin-bottom: 12px; }}
         .sl-del-badge {{
-            width: 42px;
-            height: 42px;
-            flex: 0 0 42px;
-            border-radius: 50%;
+            width: 42px; height: 42px; flex: 0 0 42px; border-radius: 50%;
             background: linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%);
             box-shadow: 0 6px 16px rgba(37, 99, 235, 0.26);
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            color: #ffffff;
-            margin-top: 2px;
+            display: flex; align-items: center; justify-content: center; color: #ffffff; margin-top: 2px;
         }}
-        .sl-del-badge svg {{
-            width: 20px;
-            height: 20px;
-        }}
-        .sl-del-title {{
-            font-size: 1.06rem;
-            font-weight: 800;
-            color: #0b2447;
-            line-height: 1.25;
-            margin: 0 0 3px 0;
-        }}
-        .sl-del-sub {{
-            font-size: 0.85rem;
-            font-weight: 400;
-            color: #5b7192;
-            line-height: 1.45;
-            margin: 0;
-        }}
+        .sl-del-badge svg {{ width: 20px; height: 20px; }}
+        .sl-del-title {{ font-size: 1.06rem; font-weight: 800; color: #0b2447; line-height: 1.25; margin: 0 0 3px 0; }}
+        .sl-del-sub {{ font-size: 0.85rem; font-weight: 400; color: #5b7192; line-height: 1.45; margin: 0; }}
 
-        /* Sağ Kırmızı Çerçeveli Tablodan Seçerek Sil Butonu */
         .st-key-sl_btn_open_del_wrap button {{
             border: 1.5px solid #f87171 !important;
             background: #fff8f8 !important;
@@ -389,18 +404,12 @@ def render():
             margin: 0 !important;
         }}
         .st-key-sl_btn_open_del_wrap button p::before {{
-            content: "";
-            display: inline-block;
-            width: 17px;
-            height: 17px;
-            background-image: url("{trash_svg}");
-            background-size: contain;
-            background-repeat: no-repeat;
-            background-position: center;
+            content: ""; display: inline-block; width: 17px; height: 17px;
+            background-image: url("{trash_svg}"); background-size: contain; background-repeat: no-repeat; background-position: center;
         }}
 
-        /* Alt Hızlı Silme Arama Kutusu ve Popover Butonu */
-        .st-key-sl_delete_card [data-testid="stMultiSelect"] [data-baseweb="select"] > div {{
+        .st-key-sl_delete_card [data-testid="stMultiSelect"] [data-baseweb="select"] > div,
+        .st-key-sl_delete_card [data-testid="stTextInput"] [data-baseweb="input"] {{
             background-color: #f1f5fc !important;
             border: 1px solid #dbe5f3 !important;
             border-radius: 11px !important;
@@ -423,41 +432,23 @@ def render():
             box-shadow: 0 6px 16px rgba(220, 38, 38, 0.22) !important;
         }}
         .st-key-sl_pop_del_wrap [data-testid="stPopover"] > div > button p {{
-            display: inline-flex !important;
-            align-items: center !important;
-            gap: 7px !important;
-            font-weight: 700 !important;
-            font-size: 13.5px !important;
-            margin: 0 !important;
+            display: inline-flex !important; align-items: center !important; gap: 7px !important;
+            font-weight: 700 !important; font-size: 13.5px !important; margin: 0 !important;
         }}
-        .st-key-sl_pop_del_wrap [data-testid="stPopover"] > div > button:disabled p {{
-            color: #7b8da8 !important;
-        }}
+        .st-key-sl_pop_del_wrap [data-testid="stPopover"] > div > button:disabled p {{ color: #7b8da8 !important; }}
         .st-key-sl_pop_del_wrap [data-testid="stPopover"] > div > button:disabled p::before {{
-            content: "";
-            display: inline-block;
-            width: 15px;
-            height: 15px;
-            background-image: url("{check_gray_svg}");
-            background-size: contain;
-            background-repeat: no-repeat;
+            content: ""; display: inline-block; width: 15px; height: 15px;
+            background-image: url("{check_gray_svg}"); background-size: contain; background-repeat: no-repeat;
         }}
-        .st-key-sl_pop_del_wrap [data-testid="stPopover"] > div > button:not(:disabled) p {{
-            color: #ffffff !important;
-        }}
+        .st-key-sl_pop_del_wrap [data-testid="stPopover"] > div > button:not(:disabled) p {{ color: #ffffff !important; }}
         .st-key-sl_pop_del_wrap [data-testid="stPopover"] > div > button:not(:disabled) p::before {{
-            content: "";
-            display: inline-block;
-            width: 15px;
-            height: 15px;
-            background-image: url("{check_white_svg}");
-            background-size: contain;
-            background-repeat: no-repeat;
+            content: ""; display: inline-block; width: 15px; height: 15px;
+            background-image: url("{check_white_svg}"); background-size: contain; background-repeat: no-repeat;
         }}
     </style>"""
     st.markdown(css, unsafe_allow_html=True)
 
-    # Üst Sayfa Başlığı (İkonlu Rozet + Başlık + Alt Başlık)
+    # Üst Sayfa Başlığı
     header_html = (
         '<div class="sl-page-root sl-page-header">'
         '<div class="sl-header-badge">'
@@ -479,13 +470,14 @@ def render():
     if st.session_state.get("complaint_deleted_msg"):
         st.success(st.session_state.pop("complaint_deleted_msg"))
 
+    tr_active = is_translation_enabled()
+    cache_token = get_complaints_cache_token()
     all_models_tuple = tuple(get_model_numbers(include_inactive=True))
-    df_all = _prepare_list_df_cached(get_complaints_cache_token(), all_models_tuple).copy()
+    df_all = _prepare_list_df_cached(cache_token, all_models_tuple, tr_active)
     if df_all.empty:
         st.info("Kayıt bulunamadı.")
         return
 
-    tr_active = is_translation_enabled()
     user_role = ((st.session_state.get("user") or {}).get("role") or "")
     can_delete = user_role in ("Yönetici", "Kalite")
 
@@ -525,7 +517,7 @@ def render():
 
         df = df_all
         if q:
-            df = df[df.astype(str).apply(lambda col: col.str.contains(q, case=False, na=False)).any(axis=1)]
+            df = df[df["_search_blob"].str.contains(q.strip().lower(), regex=False, na=False)]
         if prod_f != "Tümü":
             df = df[df["Model Grubu"] == prod_f]
         if val_f != "Tümü":
@@ -535,45 +527,13 @@ def render():
         if cause_f != "Tümü":
             df = filter_failures(df, cause_f)
 
-        df = df.copy()
-        df["ID"] = df["id"]
-        df["Şikâyet No"] = df["complaint_no"]
-        df["Kayıt Tarihi"] = df["created_at"].astype(str).str.slice(0, 10)
-        df["Ürün"] = df["Model Grubu"]
-
-        if tr_active and "tr_description" in df.columns:
-            df["Müşteri Şikâyeti"] = df.apply(
-                lambda r: r["tr_description"] if pd.notna(r.get("tr_description")) and str(r.get("tr_description")).strip() else (r.get("description") or "-"),
-                axis=1,
-            )
-        else:
-            df["Müşteri Şikâyeti"] = df["description"].fillna("-")
-
-        def resolve_solution(row):
-            if tr_active and pd.notna(row.get("tr_action_plan")) and str(row.get("tr_action_plan")).strip():
-                plan = str(row.get("tr_action_plan")).strip()
-            else:
-                plan = str(row.get("action_plan")).strip() if pd.notna(row.get("action_plan")) else ""
-            at = str(row.get("action_type")).strip() if pd.notna(row.get("action_type")) else ""
-            if plan:
-                return f"{at}: {plan}" if at else plan
-            if at:
-                return at
-            req = str(row.get("requested")).strip() if pd.notna(row.get("requested")) else ""
-            if req:
-                return req
-            return "Teknik servis incelemesi / Çözüm bekleniyor"
-
-        df["Üretilen Çözüm"] = df.apply(resolve_solution, axis=1)
-
         display_cols = [
             "ID", "Şikâyet No", "Kayıt Tarihi", "Ürün", "Arıza Grubu", "Alt Arıza Türü",
             "Ek Bulgular", "Sınıflandırma Kaynağı", "Sınıflandırma Kanıtı",
             "Kök Neden Durumu", "Şikâyet Doğruluğu", "Müşteri Şikâyeti", "Üretilen Çözüm",
         ]
-        show = df[display_cols].copy()
+        show = df[display_cols]
         total_str = f"{len(show):,}".replace(",", ".")
-        excel_bytes = _build_excel_bytes(show)
 
         st.markdown('<div class="sl-card-sep"></div>', unsafe_allow_html=True)
 
@@ -599,17 +559,26 @@ def render():
                         help="Açıldığında tablonun soluna seçim kutucukları eklenir ve birden fazla şikâyeti kolayca seçip silebilirsiniz.",
                     )
         with tb_excel:
+            excel_sig = (cache_token, q, prod_f, val_f, group_f, cause_f, tr_active, len(show))
             with st.container(key="sl_excel_btn_wrap"):
-                st.download_button(
-                    label="Excel Olarak İndir",
-                    data=excel_bytes,
-                    file_name="Kalite360_Sikayet_Listesi.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    type="secondary",
-                    use_container_width=True,
-                )
+                if st.session_state.get("sl_excel_ready_sig") == excel_sig and st.session_state.get("sl_excel_bytes"):
+                    st.download_button(
+                        label="Excel Dosyasını Kaydet",
+                        data=st.session_state["sl_excel_bytes"],
+                        file_name="Kalite360_Sikayet_Listesi.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        type="secondary",
+                        use_container_width=True,
+                        key="btn_dl_excel_ready",
+                    )
+                else:
+                    if st.button("Excel Olarak İndir", type="secondary", use_container_width=True, key="btn_prep_excel"):
+                        with st.spinner("Excel dosyası hazırlanıyor..."):
+                            st.session_state["sl_excel_bytes"] = _build_excel_bytes(show.copy())
+                            st.session_state["sl_excel_ready_sig"] = excel_sig
+                        st.rerun()
 
-    # --- KART 2: AŞAĞI KAYDIRILABİLİR TABLO KARTI (SAYFALAMA OLMADAN TÜM KAYITLAR) ---
+    # --- KART 2: AŞAĞI KAYDIRILABİLİR TABLO KARTI ---
     with st.container(key="sl_table_card"):
         if st.session_state.bulk_delete_mode:
             visible_ids = [int(x) for x in show["ID"].tolist()]
@@ -642,7 +611,7 @@ def render():
                 key="editor_delete_complaints_table",
             )
 
-            checked_visible = set(int(r["ID"]) for _, r in edited[edited["Seç"]].iterrows())
+            checked_visible = set(int(x) for x in edited.loc[edited["Seç"], "ID"].tolist())
             unchecked_visible = set(visible_ids) - checked_visible
             current_selected = (st.session_state.selected_delete_ids | checked_visible) - unchecked_visible
             st.session_state.selected_delete_ids = current_selected
@@ -675,7 +644,7 @@ def render():
             )
             return
 
-        # Normal Liste Görünümü (Aşağı doğru kaydırılabilir tam tablo; satıra tıklayınca Detay açılır)
+        # Normal Liste Görünümü
         try:
             event = st.dataframe(
                 show,
@@ -694,8 +663,8 @@ def render():
             st.dataframe(show, use_container_width=True, hide_index=True, height=475)
             selected = st.selectbox(
                 "Detayı açılacak şikâyet",
-                df.id.tolist(),
-                format_func=lambda i: f"{df.loc[df.id==i,'complaint_no'].iloc[0]} · {df.loc[df.id==i,'product'].iloc[0]}",
+                df["ID"].tolist(),
+                format_func=lambda i: f"{df.loc[df['ID']==i,'Şikâyet No'].iloc[0]} · {df.loc[df['ID']==i,'Ürün'].iloc[0]}",
             )
             if st.button("Detay sayfasına git", type="primary"):
                 st.session_state.detail_id = int(selected)
@@ -733,17 +702,38 @@ def render():
                     st.rerun()
 
         if not show.empty:
+            q_del0, q_del1, q_del2 = st.columns([1.25, 2.35, 1.10])
+            with q_del0:
+                del_search = st.text_input(
+                    "Silinecek şikâyet ara",
+                    placeholder="SK-2026-... veya ürün ara",
+                    label_visibility="collapsed",
+                    key="sl_quick_del_search",
+                )
+
+            existing_picked = [int(x) for x in st.session_state.get("multiselect_delete_complaints", [])]
+            cand_df = df[df["_search_blob"].str.contains(del_search.strip().lower(), regex=False, na=False)] if del_search.strip() else df
+            cand_head = cand_df.head(80)
+            if existing_picked:
+                picked_rows = df[df["ID"].isin(existing_picked)]
+                cand_head = pd.concat([picked_rows, cand_head]).drop_duplicates(subset=["ID"])
+
             label_map = {
-                int(r["ID"]): f"{r['Şikâyet No']} · {r['Ürün']} · {r['Kayıt Tarihi']} — {str(r['Müşteri Şikâyeti'])[:65]}"
-                for _, r in show.iterrows()
+                int(rid): f"{cno} · {prd} · {dt} — {str(desc)[:55]}"
+                for rid, cno, prd, dt, desc in zip(
+                    cand_head["ID"].tolist(),
+                    cand_head["Şikâyet No"].tolist(),
+                    cand_head["Ürün"].tolist(),
+                    cand_head["Kayıt Tarihi"].tolist(),
+                    cand_head["Müşteri Şikâyeti"].tolist(),
+                )
             }
-            q_del1, q_del2 = st.columns([3.55, 1.15])
             with q_del1:
                 quick_selected = st.multiselect(
-                    "Hızlı silinecek şikâyet(ler)i arayın ve seçin",
+                    "Hızlı silinecek şikâyet(ler)i seçin",
                     options=list(label_map.keys()),
                     format_func=lambda x: label_map.get(x, str(x)),
-                    placeholder="Şikâyet No (örn. SK-2026-...) veya ürün yazın...",
+                    placeholder="Listeden silinecek kayıtları seçin (sol kutudan arayabilirsiniz)...",
                     label_visibility="collapsed",
                     key="multiselect_delete_complaints",
                 )

@@ -3,7 +3,6 @@ import json
 import streamlit as st
 import streamlit.components.v1 as components
 from db import get_complaint, get_complaint_selector_options
-from ai_quality_engine import render_quality_engine_tab
 from utils import (
     get_ollama_status,
     test_gemini_connection,
@@ -12,12 +11,11 @@ from utils import (
     _clean_api_key,
 )
 from ai_response_drafter import (
-    RESPONSE_PURPOSES, CHANNELS, TONES, LENGTHS, AUTHORIZED_ROLES, DEFAULT_COMPANY_SETTINGS,
+    RESPONSE_PURPOSES, CHANNELS, TONES, LENGTHS,
     init_assistant_tables, get_company_settings, save_company_settings, load_user_chat_history,
     save_chat_message, clear_user_chat_history, save_draft_to_db, get_saved_drafts,
     is_user_authorized, inspect_complaint_context, generate_customer_response_draft,
 )
-from ai_agent_engine import process_ai_query
 
 _ASSISTANT_TABLES_READY = False
 
@@ -73,8 +71,8 @@ def inject_custom_css(is_fullscreen: bool = False, qa_open: bool = False):
         chat_h = "calc(85vh - 420px)" if qa_open else "calc(85vh - 260px)"
         popover_pos_css = f"""
         div[data-baseweb="popover"]:has(.k360-ai-pop-marker) {{ z-index: 999999 !important; }}
-        div[data-baseweb="popover"]:has(.k360-ai-pop-marker) > div,
-        div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) {{
+        div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker),
+        div[data-baseweb="popover"]:has(.k360-ai-pop-marker) > div {{
             background: {bg_surface} !important; color: #0f172a !important;
             width: 52vw !important; min-width: min(580px, calc(100vw - 24px)) !important;
             max-width: calc(100vw - 24px) !important; height: 85vh !important;
@@ -120,7 +118,7 @@ def inject_custom_css(is_fullscreen: bool = False, qa_open: bool = False):
         .st-key-k360_ai_fab_wrap button[data-testid="stPopoverButton"] svg {{ display: none !important; }}
         {popover_pos_css}
 
-        /* Üst Başlık Alanı (Diğer Sayfalarla Birebir Uyumlu İkonlu Rozet) */
+        /* Üst Başlık Alanı */
         .k360-ai-hdr-wrap {{
             display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
         }}
@@ -156,7 +154,7 @@ def inject_custom_css(is_fullscreen: bool = False, qa_open: bool = False):
         .k360-ai-status-pill.ready .k360-ai-status-dot {{ background: #10b981; }}
         .k360-ai-status-pill.fallback .k360-ai-status-dot {{ background: #f59e0b; }}
 
-        /* Küçült / Tam Ekran Butonu (Şikâyet Listesine Dön Stili) */
+        /* Küçült / Tam Ekran Butonu */
         div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) .st-key-btn_toggle_ai_fullscreen button {{
             border-radius: 11px !important; min-height: 38px !important;
             background: linear-gradient(180deg, #ffffff 0%, #eff6ff 100%) !important;
@@ -178,61 +176,53 @@ def inject_custom_css(is_fullscreen: bool = False, qa_open: bool = False):
             background-image: url("{fs_icon_uri}"); background-size: contain; background-repeat: no-repeat;
         }}
 
-        /* Sekme (Tab) Barı — Kurumsal Buton (Segmented Pill) Tasarımı */
-        div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) [data-baseweb="tab-list"] {{
-            gap: 8px !important;
+        /* Hızlı (Lazy) Segmented Pill Sekme Barı */
+        div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) .st-key-k360_ai_seg_tabs {{
             background: #e9f2fc !important;
             border: 1px solid #d4e3f6 !important;
             border-radius: 14px !important;
             padding: 6px !important;
             margin-top: 6px !important;
-            margin-bottom: 14px !important;
+            margin-bottom: 12px !important;
             box-shadow: inset 0 1px 3px rgba(15, 38, 74, 0.05) !important;
         }}
-        div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) [data-baseweb="tab-border"],
-        div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) [data-baseweb="tab-highlight"],
-        div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) .react-aria-SelectionIndicator {{
-            display: none !important;
+        div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) .st-key-k360_ai_seg_tabs [data-testid="stHorizontalBlock"] {{
+            gap: 8px !important;
+            flex-wrap: nowrap !important;
         }}
-        div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) [data-baseweb="tab"],
-        div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) [role="tab"] {{
-            flex: 1 1 0% !important;
-            justify-content: center !important;
-            padding: 9px 14px !important;
+        div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) .st-key-k360_ai_seg_tabs button[kind="secondary"] {{
             border-radius: 10px !important;
+            min-height: 38px !important;
+            padding: 8px 10px !important;
             background: #ffffff !important;
             border: 1px solid #d4e3f6 !important;
-            white-space: nowrap !important;
-            font-size: 0.86rem !important;
-            font-weight: 700 !important;
             color: #1e3a5f !important;
+            font-size: 0.84rem !important;
+            font-weight: 700 !important;
             box-shadow: 0 2px 6px rgba(15, 38, 74, 0.04) !important;
-            transition: all 0.16s ease !important;
         }}
-        div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) [data-baseweb="tab"]:hover,
-        div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) [role="tab"]:hover {{
+        div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) .st-key-k360_ai_seg_tabs button[kind="secondary"]:hover {{
             background: #eff6ff !important;
             border-color: #93c5fd !important;
             color: #1d4ed8 !important;
-            transform: translateY(-1px) !important;
         }}
-        div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) [data-baseweb="tab"][aria-selected="true"],
-        div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) [role="tab"][aria-selected="true"] {{
+        div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) .st-key-k360_ai_seg_tabs button[kind="primary"] {{
+            border-radius: 10px !important;
+            min-height: 38px !important;
+            padding: 8px 10px !important;
             background: linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%) !important;
             border: 1px solid #1d4ed8 !important;
             color: #ffffff !important;
+            font-size: 0.84rem !important;
+            font-weight: 750 !important;
             box-shadow: 0 6px 14px rgba(37, 99, 235, 0.28) !important;
-            transform: none !important;
         }}
-        div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) [role="tab"][aria-selected="true"] p,
-        div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) [role="tab"][aria-selected="true"] span,
-        div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) [role="tab"][aria-selected="true"] svg {{
+        div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) .st-key-k360_ai_seg_tabs button[kind="primary"] p {{
             color: #ffffff !important;
-            fill: currentColor !important;
             font-weight: 750 !important;
         }}
 
-        /* AI Aktif Toggle — Kırmızı Yerine Kurumsal Mavi */
+        /* AI Aktif Toggle */
         div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) [data-testid="stCheckbox"] label p {{
             font-size: 13px !important; font-weight: 700 !important; color: #0f294d !important;
         }}
@@ -243,7 +233,7 @@ def inject_custom_css(is_fullscreen: bool = False, qa_open: bool = False):
             background-color: #cbd5e1 !important; border-color: #cbd5e1 !important;
         }}
 
-        /* Temizle Butonu (Bu Kaydı Sil Stili - Yumuşak Kırmızı Çerçeve) */
+        /* Temizle Butonu */
         div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) .st-key-btn_clear_ai_chat button {{
             border-radius: 10px !important; min-height: 36px !important;
             border: 1.5px solid #f87171 !important;
@@ -265,7 +255,7 @@ def inject_custom_css(is_fullscreen: bool = False, qa_open: bool = False):
             background-image: url("{trash_svg}"); background-size: contain; background-repeat: no-repeat;
         }}
 
-        /* Genel Popover İçi Butonlar (Kurumsal Mavi & Buz-Mavisi) */
+        /* Genel Popover İçi Butonlar */
         div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) .stButton > button[kind="secondary"],
         div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) .stDownloadButton > button[kind="secondary"] {{
             border-radius: 10px !important; font-size: 12.5px !important; font-weight: 700 !important;
@@ -299,7 +289,7 @@ def inject_custom_css(is_fullscreen: bool = False, qa_open: bool = False):
             color: #ffffff !important; font-weight: 700 !important;
         }}
 
-        /* Expander & Form Girdileri (Diğer Sayfalarla Birebir Aynı) */
+        /* Expander & Form Girdileri */
         div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) [data-testid="stExpander"] {{
             background: #ffffff !important; border: 1px solid #dbe7f7 !important;
             border-radius: 14px !important; box-shadow: 0 4px 16px rgba(15, 52, 108, 0.045) !important;
@@ -334,7 +324,7 @@ def inject_custom_css(is_fullscreen: bool = False, qa_open: bool = False):
             background: linear-gradient(135deg, #eff6ff 0%, #f8fbff 100%) !important;
         }}
 
-        /* Dinamik Uzayan Sohbet Geçmişi Kartı */
+        /* Sohbet Geçmişi Kartı */
         div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) .st-key-ai_msg_scroll_box {{
             height: {chat_h} !important;
             min-height: 220px !important;
@@ -364,7 +354,7 @@ def inject_custom_css(is_fullscreen: bool = False, qa_open: bool = False):
             background-color: #ffffff !important; border-bottom: 1px solid #edf2f9 !important;
         }}
 
-        /* Birleşik Sohbet Yazma Barı (+ Butonu, Metin Alanı ve ↑ Gönder Butonu) */
+        /* Birleşik Sohbet Yazma Barı */
         div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) .st-key-chat_composer_bar {{
             background: #ffffff !important;
             border: 1.5px solid #c9ddf5 !important;
@@ -396,7 +386,7 @@ def inject_custom_css(is_fullscreen: bool = False, qa_open: bool = False):
             height: 38px !important; padding: 0 6px !important; font-size: 13.5px !important; color: #0f294d !important;
         }}
 
-        /* Mavi Yuvarlak + (Hızlı Komut Aç/Kapat) ve ↑ (Gönder) Butonları */
+        /* Mavi Yuvarlak + ve ↑ Butonları */
         div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) .st-key-btn_toggle_qa button,
         div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) .st-key-chat_composer_bar [data-testid="stFormSubmitButton"] button {{
             width: 38px !important; min-width: 38px !important; max-width: 38px !important;
@@ -434,7 +424,7 @@ def inject_custom_css(is_fullscreen: bool = False, qa_open: bool = False):
             background: #e8f2fe !important; border-color: #2563eb !important; color: #1d4ed8 !important;
         }}
 
-        /* Müşteri Geri Dönüşü ve 6M Sekmesi Bilgi Şeridi */
+        /* Müşteri Geri Dönüşü Bilgi Şeridi */
         .k360-ai-ctx-strip {{
             background: #ffffff; border: 1px solid #dbe7f7; border-radius: 12px;
             padding: 9px 14px; margin: 4px 0 10px 0;
@@ -472,6 +462,8 @@ def render_chat():
         st.session_state.use_ollama_ai = True
     if "show_quick_commands" not in st.session_state:
         st.session_state.show_quick_commands = False
+    if "ai_active_tab" not in st.session_state:
+        st.session_state.ai_active_tab = "chat"
 
     is_fs = st.session_state.ai_chat_fullscreen
     qa_open = st.session_state.show_quick_commands
@@ -523,13 +515,21 @@ def render_chat():
                     st.session_state.ai_chat_fullscreen = not is_fs
                     st.rerun()
 
-            tab_chat, tab_draft, tab_qe = st.tabs([
-                ":material/forum: Sohbet & Analiz",
-                ":material/mail: Müşteri Geri Dönüşü Oluştur",
-                ":material/precision_manufacturing: 6M & DÖF / 8D",
-            ])
+            active_tab = st.session_state.ai_active_tab
+            with st.container(key="k360_ai_seg_tabs"):
+                tc1, tc2, tc3 = st.columns([1.0, 1.32, 1.0], gap="small")
+                if tc1.button("💬 Sohbet & Analiz", key="btn_ai_tab_chat", type="primary" if active_tab == "chat" else "secondary", use_container_width=True):
+                    st.session_state.ai_active_tab = "chat"
+                    st.rerun()
+                if tc2.button("✉️ Müşteri Geri Dönüşü Oluştur", key="btn_ai_tab_draft", type="primary" if active_tab == "draft" else "secondary", use_container_width=True):
+                    st.session_state.ai_active_tab = "draft"
+                    st.rerun()
+                if tc3.button("🧩 6M & DÖF / 8D", key="btn_ai_tab_qe", type="primary" if active_tab == "qe" else "secondary", use_container_width=True):
+                    st.session_state.ai_active_tab = "qe"
+                    st.rerun()
 
-            with tab_chat:
+            # --- SEKME 1: SOHBET & ANALİZ ---
+            if active_tab == "chat":
                 top_c1, top_c2, top_c3 = st.columns([3.2, 1.0, 0.9])
                 top_c1.caption("Veritabanındaki tüm şikâyet, kök neden ve DÖF kayıtlarıyla anlık sohbet edin")
                 st.session_state.use_ollama_ai = top_c2.toggle("AI Aktif", value=st.session_state.use_ollama_ai, key="tgl_ollama_mode")
@@ -657,6 +657,7 @@ def render_chat():
                             spinner_txt = f"Kalite360 veritabanı ve {ollama_info['active_engine']} analiz ediyor..." if (ollama_info["available"] and st.session_state.use_ollama_ai) else "Kalite360 veritabanı değerlendiriliyor..."
                             with st.spinner(spinner_txt):
                                 try:
+                                    from ai_agent_engine import process_ai_query
                                     reply = process_ai_query(active_prompt, user)
                                 except Exception as exc:
                                     reply = f"❌ İşlem sırasında bir hata oluştu: `{exc}`"
@@ -666,7 +667,8 @@ def render_chat():
                     save_chat_message(username, "assistant", reply)
                     st.rerun()
 
-            with tab_draft:
+            # --- SEKME 2: MÜŞTERİ GERİ DÖNÜŞÜ OLUŞTUR (SADECE BU SEKME SEÇİLİNCE ÇALIŞIR) ---
+            elif active_tab == "draft":
                 ok_auth, auth_msg = is_user_authorized(user)
                 if not ok_auth:
                     st.error(f"🔒 {auth_msg}")
@@ -786,5 +788,7 @@ def render_chat():
                         save_company_settings({"company_name": c_name.strip(), "closing_template": c_sign.strip(), "contact_info": c_info.strip()})
                         st.success("Kurumsal imza ayarları güncellendi.")
 
-            with tab_qe:
+            # --- SEKME 3: 6M & DÖF / 8D (SADECE BU SEKME SEÇİLİNCE ÇALIŞIR) ---
+            elif active_tab == "qe":
+                from ai_quality_engine import render_quality_engine_tab
                 render_quality_engine_tab(user)

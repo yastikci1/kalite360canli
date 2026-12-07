@@ -509,3 +509,120 @@ def get_semantic_cosine_scores(all_df, target_row: dict, candidate_ids: list, ca
         return {cid: float(np.clip(sim, 0.0, 1.0)) for cid, sim in zip(valid_cids, hybrid_sims)}
     except Exception:
         return {}
+
+
+# ============================================================================
+# 4. NLP SKOR ÖLÇEKLENDİRME, RENKLENDİRME VE AÇIKLANABİLİRLİK YARDIMCILARI
+# ============================================================================
+
+def format_nlp_score(score: float) -> str:
+    """NLP skorunu (-1.00 .. +1.00) işaretli ve nötr sıfır ('0.00') duyarlı biçimde formatlar."""
+    try:
+        val = float(score)
+        if np.isnan(val):
+            val = 0.0
+    except Exception:
+        val = 0.0
+    val = max(-1.0, min(1.0, val))
+    rounded = round(val, 2)
+    if abs(rounded) < 0.005:
+        return "0.00"
+    return f"{rounded:+.2f}"
+
+
+def _lerp_hex(hex_a: str, hex_b: str, t: float) -> str:
+    t = max(0.0, min(1.0, float(t)))
+    ra, ga, ba = int(hex_a[1:3], 16), int(hex_a[3:5], 16), int(hex_a[5:7], 16)
+    rb, gb, bb = int(hex_b[1:3], 16), int(hex_b[3:5], 16), int(hex_b[5:7], 16)
+    r = int(round(ra + (rb - ra) * t))
+    g = int(round(ga + (gb - ga) * t))
+    b = int(round(ba + (bb - ba) * t))
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+
+def describe_nlp_score(score: float) -> dict:
+    """
+    -1 (Negatif / Kırmızı), 0 (Nötr / Gri), +1 (Pozitif / Yeşil) ölçeğine göre
+    NLP skorunun anlam etiketini, renk paletini ve ölçek konumunu döndürür.
+    """
+    try:
+        raw = float(score)
+        if np.isnan(raw):
+            raw = 0.0
+    except Exception:
+        raw = 0.0
+
+    clamped = max(-1.0, min(1.0, raw))
+    rounded = round(clamped, 2)
+    if abs(rounded) < 0.005:
+        rounded = 0.0
+
+    formatted = format_nlp_score(rounded)
+    scale_pct = round((clamped + 1.0) * 50.0, 1)
+    # calculate_nlp_priority içindeki (50.0 - score * 64.0) formülündeki baz etki karşılığı
+    priority_delta = round(-clamped * 64.0, 1)
+    if abs(priority_delta) < 0.05:
+        priority_delta = 0.0
+
+    if rounded <= -0.50:
+        polarity = "Negatif"
+        label = "Belirgin negatif"
+        color_family = "red"
+        text_hex, bg_hex, border_hex, dark_text_hex = "#b91c1c", "#fee2e2", "#fca5a5", "#f87171"
+    elif rounded <= -0.15:
+        polarity = "Negatif"
+        label = "Hafif negatif"
+        color_family = "red"
+        text_hex, bg_hex, border_hex, dark_text_hex = "#dc2626", "#fef2f2", "#fecaca", "#fca5a5"
+    elif rounded < -0.02:
+        polarity = "Negatif"
+        label = "Nötre yakın negatif"
+        color_family = "red"
+        text_hex, bg_hex, border_hex, dark_text_hex = "#be123c", "#fff1f2", "#fecdd3", "#fda4af"
+    elif rounded <= 0.02:
+        polarity = "Nötr"
+        label = "Nötr"
+        color_family = "gray"
+        text_hex, bg_hex, border_hex, dark_text_hex = "#475569", "#f1f5f9", "#cbd5e1", "#cbd5e1"
+    elif rounded < 0.18:
+        polarity = "Pozitif"
+        label = "Nötre yakın pozitif"
+        color_family = "green"
+        text_hex, bg_hex, border_hex, dark_text_hex = "#15803d", "#f0fdf4", "#bbf7d0", "#86efac"
+    elif rounded < 0.50:
+        polarity = "Pozitif"
+        label = "Hafif pozitif"
+        color_family = "green"
+        text_hex, bg_hex, border_hex, dark_text_hex = "#15803d", "#dcfce7", "#86efac", "#4ade80"
+    else:
+        polarity = "Pozitif"
+        label = "Belirgin pozitif"
+        color_family = "green"
+        text_hex, bg_hex, border_hex, dark_text_hex = "#166534", "#dcfce7", "#4ade80", "#4ade80"
+
+    if rounded < -0.02:
+        # 0.00 (Gri #64748b) -> -1.00 (Kırmızı #dc2626), düşük değerlerde de belirgin kırmızı tonu koru
+        t = min(1.0, 0.32 + abs(clamped) * 0.68)
+        marker_hex = _lerp_hex("#64748b", "#dc2626", t)
+    elif rounded > 0.02:
+        # 0.00 (Gri #64748b) -> +1.00 (Yeşil #16a34a), düşük pozitif değerlerde de seçilebilir yeşil tonu koru
+        t = min(1.0, 0.34 + abs(clamped) * 0.66)
+        marker_hex = _lerp_hex("#64748b", "#16a34a", t)
+    else:
+        marker_hex = "#64748b"
+
+    return {
+        "score": rounded,
+        "formatted": formatted,
+        "polarity": polarity,
+        "label": label,
+        "color_family": color_family,
+        "hex": marker_hex,
+        "text_hex": text_hex,
+        "bg_hex": bg_hex,
+        "border_hex": border_hex,
+        "dark_text_hex": dark_text_hex,
+        "scale_pct": scale_pct,
+        "priority_delta": priority_delta,
+    }
+

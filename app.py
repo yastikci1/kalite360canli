@@ -28,6 +28,7 @@ def _sync_hot_modules():
         ("views.sikayet_detayi", base_dir / "views" / "sikayet_detayi.py"),
         ("views.veri_aktarimi", base_dir / "views" / "veri_aktarimi.py"),
         ("views.yonetim", base_dir / "views" / "yonetim.py"),
+        ("views.kullanim_kilavuzu", base_dir / "views" / "kullanim_kilavuzu.py"),
     ]
     mtimes = getattr(sys, "_kalite360_mod_mtimes", None)
     first_sync = mtimes is None
@@ -52,12 +53,38 @@ def _sync_hot_modules():
         mtimes[mod_name] = cur_mtime
 
 
-_sync_hot_modules()
-from db import init_db, authenticate, get_last_update_info
+if os.getenv("KALITE360_HOT_RELOAD", "0") == "1":
+    _sync_hot_modules()
+
+from db import init_db, authenticate, get_last_update_info, get_complaints_cache_token
 
 st.set_page_config(page_title="Kalite360 Fabrika", page_icon="🏭", layout="wide")
 
 init_db()
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _get_cached_last_update_info(cache_token):
+    return get_last_update_info()
+
+
+@st.cache_data(show_spinner=False)
+def _load_login_bg_urls():
+    assets_dir = _Path(__file__).resolve().parent / "assets"
+    canvas_jpg = assets_dir / "kalite360_login_canvas.jpg"
+    factory_jpg = assets_dir / "kalite360_factory_bg.jpg"
+    if canvas_jpg.is_file():
+        canvas_url = "data:image/jpeg;base64," + base64.b64encode(canvas_jpg.read_bytes()).decode("ascii")
+    elif factory_jpg.is_file():
+        canvas_url = "data:image/jpeg;base64," + base64.b64encode(factory_jpg.read_bytes()).decode("ascii")
+    else:
+        canvas_url = ""
+    if factory_jpg.is_file():
+        factory_url = "data:image/jpeg;base64," + base64.b64encode(factory_jpg.read_bytes()).decode("ascii")
+    else:
+        factory_url = canvas_url
+    return canvas_url, factory_url
+
 
 if "user" not in st.session_state:
     st.session_state.user = None
@@ -81,7 +108,8 @@ MENU_ICONS = {
     "Dashboard": "Dashboard",
     "Şikâyet Listesi": "Şikâyet Listesi",
     "Veri Aktarımı": "Veri Aktarımı",
-    "Yönetim": "Yönetim"
+    "Yönetim": "Yönetim",
+    "Kullanım Kılavuzu": "Kullanım Kılavuzu",
 }
 
 VALID_PAGES = list(MENU_ICONS.keys()) + ["Şikâyet Detayı"]
@@ -168,7 +196,7 @@ st.markdown("""<style>
         }
     }
 
-    /* Üst ve yan boşlukları azaltarak ekran alanını verimli kullanma (Giriş sayfası hariç) */
+    /* Üst ve yan boşlukları azaltarak ekran alanını verimli kullanma + Küçültme/Büyütme (Zoom) Kararlılığı */
     [data-testid="stAppViewContainer"]:not(:has(.st-key-login_left)) [data-testid="stHeader"] {
         background: transparent !important;
         height: 2.2rem !important;
@@ -177,9 +205,57 @@ st.markdown("""<style>
     [data-testid="stAppViewContainer"]:not(:has(.st-key-login_left)) .block-container {
         padding-top: 1.25rem !important;
         padding-bottom: 2.2rem !important;
-        padding-left: 2.2rem !important;
-        padding-right: 2.2rem !important;
+        padding-left: clamp(1rem, 2vw, 2.2rem) !important;
+        padding-right: clamp(1rem, 2vw, 2.2rem) !important;
+        max-width: 1540px !important;
+        width: 100% !important;
+        margin-left: auto !important;
+        margin-right: auto !important;
+        box-sizing: border-box !important;
+    }
+    [data-testid="stAppViewContainer"]:not(:has(.st-key-login_left)) [data-testid="stMainBlockContainer"] [data-testid="stHorizontalBlock"] > [data-testid="stColumn"],
+    [data-testid="stAppViewContainer"]:not(:has(.st-key-login_left)) [data-testid="stMainBlockContainer"] [data-testid="stHorizontalBlock"] > [data-testid="column"] {
+        min-width: 0 !important;
+    }
+    [data-testid="stAppViewContainer"]:not(:has(.st-key-login_left)) [data-baseweb="tab-list"] {
+        overflow-x: auto !important;
+        overflow-y: hidden !important;
+        scrollbar-width: thin;
         max-width: 100% !important;
+    }
+    [data-testid="stAppViewContainer"]:not(:has(.st-key-login_left)) [data-testid="stHeaderActionElements"],
+    [data-testid="stAppViewContainer"]:not(:has(.st-key-login_left)) h1 a,
+    [data-testid="stAppViewContainer"]:not(:has(.st-key-login_left)) h2 a,
+    [data-testid="stAppViewContainer"]:not(:has(.st-key-login_left)) h3 a,
+    [data-testid="stAppViewContainer"]:not(:has(.st-key-login_left)) h4 a {
+        display: none !important;
+    }
+    @media (max-width: 1180px) {
+        [data-testid="stAppViewContainer"]:not(:has(.st-key-login_left)) [data-testid="stMainBlockContainer"] [data-testid="stHorizontalBlock"] {
+            flex-wrap: wrap !important;
+        }
+        [data-testid="stAppViewContainer"]:not(:has(.st-key-login_left)) [data-testid="stMainBlockContainer"] [data-testid="stHorizontalBlock"] > [data-testid="stColumn"],
+        [data-testid="stAppViewContainer"]:not(:has(.st-key-login_left)) [data-testid="stMainBlockContainer"] [data-testid="stHorizontalBlock"] > [data-testid="column"] {
+            flex: 1 1 220px !important;
+            min-width: min(220px, 100%) !important;
+        }
+        [data-testid="stAppViewContainer"]:not(:has(.st-key-login_left)) [data-testid="stMainBlockContainer"] [data-testid="stHorizontalBlock"] > [data-testid="stColumn"]:has([class*="st-key-dash_chart_"]),
+        [data-testid="stAppViewContainer"]:not(:has(.st-key-login_left)) [data-testid="stMainBlockContainer"] [data-testid="stHorizontalBlock"] > [data-testid="column"]:has([class*="st-key-dash_chart_"]),
+        [data-testid="stAppViewContainer"]:not(:has(.st-key-login_left)) [data-testid="stMainBlockContainer"] [data-testid="stHorizontalBlock"] > [data-testid="stColumn"]:has([class*="st-key-sd_card_ch"]),
+        [data-testid="stAppViewContainer"]:not(:has(.st-key-login_left)) [data-testid="stMainBlockContainer"] [data-testid="stHorizontalBlock"] > [data-testid="column"]:has([class*="st-key-sd_card_ch"]),
+        [data-testid="stAppViewContainer"]:not(:has(.st-key-login_left)) [data-testid="stMainBlockContainer"] [data-testid="stHorizontalBlock"] > [data-testid="stColumn"]:has(.st-key-sim_table_wrap),
+        [data-testid="stAppViewContainer"]:not(:has(.st-key-login_left)) [data-testid="stMainBlockContainer"] [data-testid="stHorizontalBlock"] > [data-testid="stColumn"]:has(.st-key-sim_diff_panel_card) {
+            flex: 1 1 420px !important;
+            min-width: min(420px, 100%) !important;
+        }
+        .st-key-chat_composer_bar [data-testid="stHorizontalBlock"] {
+            flex-wrap: nowrap !important;
+        }
+        .st-key-chat_composer_bar [data-testid="stHorizontalBlock"] > [data-testid="stColumn"],
+        .st-key-chat_composer_bar [data-testid="stHorizontalBlock"] > [data-testid="column"] {
+            flex: initial !important;
+            min-width: 0 !important;
+        }
     }
     [data-testid="stAppViewContainer"]:not(:has(.st-key-login_left)) h1 {
         padding-top: 0 !important;
@@ -381,25 +457,12 @@ st.markdown("""<style>
     }
 </style>""", unsafe_allow_html=True)
 
+
 def login():
     """Kalite360 kurumsal giriş sayfası (kavisli dalga + bulanık fabrika arka planı). Kimlik doğrulama mantığı değişmez."""
-    import base64
-    from pathlib import Path
     from textwrap import dedent
 
-    assets_dir = Path(__file__).resolve().parent / "assets"
-    canvas_jpg = assets_dir / "kalite360_login_canvas.jpg"
-    factory_jpg = assets_dir / "kalite360_factory_bg.jpg"
-    if canvas_jpg.is_file():
-        canvas_url = "data:image/jpeg;base64," + base64.b64encode(canvas_jpg.read_bytes()).decode("ascii")
-    elif factory_jpg.is_file():
-        canvas_url = "data:image/jpeg;base64," + base64.b64encode(factory_jpg.read_bytes()).decode("ascii")
-    else:
-        canvas_url = ""
-    if factory_jpg.is_file():
-        factory_url = "data:image/jpeg;base64," + base64.b64encode(factory_jpg.read_bytes()).decode("ascii")
-    else:
-        factory_url = canvas_url
+    canvas_url, factory_url = _load_login_bg_urls()
 
     user_svg = "data:image/svg+xml;base64," + base64.b64encode(
         ("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' "
@@ -915,6 +978,7 @@ def login():
                     </div>
                     """), unsafe_allow_html=True)
 
+
 if not st.session_state.user:
     login()
     st.stop()
@@ -966,7 +1030,7 @@ for menu_key, menu_label in MENU_ICONS.items():
 
 page = st.session_state["page_nav"]
 
-last_upd = get_last_update_info()
+last_upd = _get_cached_last_update_info(get_complaints_cache_token())
 st.sidebar.markdown(
     f'<div class="sidebar-sync-card" title="Son işlem: {last_upd["source"]}">'
     f'<div class="sidebar-sync-label">Son Güncelleme Zamanı</div>'
@@ -981,7 +1045,7 @@ if st.sidebar.button("Çıkış yap", key="btn_logout_sidebar", use_container_wi
     st.session_state.user = None
     st.rerun()
 
-if page not in ("Şikâyet Detayı", "Dashboard", "Şikâyet Listesi", "Veri Aktarımı", "Yönetim"):
+if page not in ("Şikâyet Detayı", "Dashboard", "Şikâyet Listesi", "Veri Aktarımı", "Yönetim", "Kullanım Kılavuzu"):
     st.title(page)
 
 # --- ROUTER (YÖNLENDİRİCİ) ---
@@ -1000,6 +1064,9 @@ elif page == "Veri Aktarımı":
 elif page == "Yönetim":
     import views.yonetim as v_yonetim
     v_yonetim.render()
+elif page == "Kullanım Kılavuzu":
+    import views.kullanim_kilavuzu as v_kullanim_kilavuzu
+    v_kullanim_kilavuzu.render()
 
 # SOHBET ASİSTANI BİLEŞENİ
 import ai_chat_widget

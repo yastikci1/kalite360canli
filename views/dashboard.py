@@ -18,6 +18,7 @@ import plotly.graph_objects as go
 from db import complaints, get_complaints_cache_token
 from utils import _classify_validity_cached
 from model_registry import get_model_numbers, resolve_record_model
+from nlp_engine import calculate_nlp_priority, describe_nlp_score
 
 TR_MONTH_NAMES = {
     1: "Oca", 2: "Şub", 3: "Mar", 4: "Nis", 5: "May", 6: "Haz",
@@ -141,33 +142,220 @@ def render_section_header(title: str, info_title: str, info_text: str):
     )
 
 
-def localize_and_align_tab_info():
+def _build_product_priority_figure(
+    df_plot: pd.DataFrame,
+    target_focus: str = "",
+    chart_height: int = 262,
+    show_x_title: bool = False,
+) -> go.Figure:
+    custom_rows = []
+    for _, r in df_plot.iterrows():
+        nlp_info = describe_nlp_score(r.get("Ortalama_NLP", 0.0))
+        custom_rows.append([
+            nlp_info["formatted"],
+            nlp_info["label"],
+            nlp_info["dark_text_hex"],
+            format_int_tr(int(r["Vaka_Sayisi"])),
+        ])
+
+    fig = go.Figure(go.Bar(
+        x=df_plot["Ortalama_Skor"],
+        y=df_plot["Ürün Grubu"],
+        orientation="h",
+        customdata=custom_rows,
+        text=[f"{s:.1f} ({format_int_tr(c)})" for s, c in zip(df_plot["Ortalama_Skor"], df_plot["Vaka_Sayisi"])],
+        textposition="outside",
+        cliponaxis=False,
+        marker=dict(
+            color=["#1d4ed8" if p == target_focus else "#0284c7" for p in df_plot["Ürün Grubu"]],
+            cornerradius=4,
+        ),
+        hovertemplate=(
+            "Ürün: <b>%{y}</b><br>"
+            "• Ortalama Öncelik Skoru: <b>%{x:.1f}</b><br>"
+            "• Ortalama NLP Skoru: <span style='color:%{customdata[2]};'><b>%{customdata[0]}</b> (%{customdata[1]})</span><br>"
+            "• Şikâyet Sayısı: <b>%{customdata[3]}</b>"
+            "<extra></extra>"
+        ),
+    ))
+    fig.update_layout(
+        height=chart_height,
+        margin=dict(l=8, r=32, t=8, b=10 if show_x_title else 8),
+        plot_bgcolor="rgba(0,0,0,0)",
+        paper_bgcolor="rgba(0,0,0,0)",
+        hovermode="y",
+        hoverlabel=dict(
+            bgcolor="#0f172a",
+            bordercolor="#334155",
+            font=dict(color="#f8fafc", size=12.5, family="Inter, Segoe UI, sans-serif"),
+            align="left",
+        ),
+        xaxis=dict(
+            title="Ortalama Öncelik Skoru (/ 100)" if show_x_title else "",
+            range=[0, 124],
+            tickvals=[0, 25, 50, 75, 100],
+            showgrid=True,
+            gridcolor="rgba(148,163,184,0.22)",
+            zeroline=False,
+        ),
+        yaxis=dict(title="", showgrid=False, automargin=True, tickfont=dict(size=12)),
+    )
+    return fig
+
+
+def render_symptom_conversion_table(summary_tbl: pd.DataFrame, total_complaints: int):
+    if summary_tbl.empty:
+        st.info("Dönüşüm özeti için veri bulunamadı.")
+        return
+
+    tot_str = format_int_tr(total_complaints)
+
+    headers = [
+        (
+            "Şikâyet Konusu",
+            "left",
+            "tip-left",
+            "Şikâyet Konusu",
+            "Müşteri bildirim metninde ifade edilen semptom ve şikâyet ifadelerine göre gruplanan başvuru kategorisidir.",
+        ),
+        (
+            "Başvuru",
+            "right",
+            "tip-mid",
+            "Başvuru Sayısı",
+            f"İlgili şikâyet konusunda iletilen toplam müşteri şikâyeti / başvuru sayısıdır (Seçili toplam başvuru: <b>{tot_str}</b>).",
+        ),
+        (
+            "Başvuru Payı",
+            "right",
+            "tip-mid",
+            "Başvuru Payı",
+            "İlgili şikâyet konusunun toplam başvuru sayısına oranıdır."
+            "<span class='k360-tip-formula'>Başvuru Payı = (İlgili Konunun Başvuru Sayısı / Toplam Başvuru Sayısı) × 100</span>",
+        ),
+        (
+            "Doğrulanan Arıza",
+            "right",
+            "tip-mid",
+            "Doğrulanan Arıza",
+            "İlgili şikâyet konusundaki başvurular içinde teknik servis / üretici incelemesiyle ürün kaynaklı gerçek arıza olduğu teyit edilen kayıt sayısıdır.",
+        ),
+        (
+            "Arıza Oranı",
+            "right",
+            "tip-right",
+            "Arıza Oranı",
+            "İlgili şikâyet konusunda doğrulanan arızaların o konudaki başvuru sayısına oranıdır."
+            "<span class='k360-tip-formula'>Arıza Oranı = (Doğrulanan Arıza / Başvuru Sayısı) × 100</span>",
+        ),
+        (
+            "Ort. Öncelik",
+            "right",
+            "tip-right",
+            "Ortalama Öncelik",
+            "İlgili şikâyet konusundaki kayıtların (0–100 ölçeğindeki) ortalama öncelik skorudur."
+            "<span class='k360-tip-formula'>Ortalama Öncelik = Konudaki Öncelik Skorları Toplamı / Başvuru Sayısı</span>",
+        ),
+    ]
+
+    th_cells = []
+    for idx, (lbl, align, tip_cls, tip_t, tip_b) in enumerate(headers):
+        info_badge = '<span class="k360-th-i">i</span>' if idx > 0 else ""
+        th_cells.append(
+            f'<th class="align-{align}">'
+            f'<div class="k360-tbl-tip-host {tip_cls}">'
+            f'<span class="k360-th-lbl">{escape(lbl)}{info_badge}</span>'
+            f'<div class="k360-tbl-tooltip"><strong>{escape(tip_t)}</strong>{tip_b}</div>'
+            f'</div></th>'
+        )
+
+    body_rows = []
+    for _, r in summary_tbl.iterrows():
+        cat_raw = str(r["_sym_cat"])
+        cat_esc = escape(cat_raw)
+        cnt = int(r["Sikayet_Sayisi"])
+        dog = int(r["Dogrulanan"])
+        ort = float(r["Ort_Skor"])
+        cnt_str = format_int_tr(cnt)
+        dog_str = format_int_tr(dog)
+        pay_val = (cnt / total_complaints * 100.0) if total_complaints else 0.0
+        ariza_val = (dog / cnt * 100.0) if cnt else 0.0
+        pay_str = format_pct_tr(pay_val, 1)
+        ariza_str = format_pct_tr(ariza_val, 1)
+        ort_str = f"{ort:.1f}"
+
+        tip_cat = (
+            f"<strong>{cat_esc}</strong>"
+            f"Müşteri bildirim metinlerinden bu semptom grubuna sınıflandırılan kayıt özeti."
+        )
+        tip_cnt = (
+            f"<strong>Başvuru Sayısı — {cat_esc}</strong>"
+            f"Bu şikâyet konusunda toplam <b>{cnt_str}</b> başvuru bulunmaktadır "
+            f"(Seçili toplam başvuru: <b>{tot_str}</b>)."
+        )
+        tip_pay = (
+            f"<strong>Başvuru Payı — {cat_esc}</strong>"
+            f"İlgili şikâyet konusunun toplam başvuru sayısına oranıdır."
+            f"<span class='k360-tip-formula'>({cnt_str} / {tot_str}) × 100 = {pay_str}</span>"
+        )
+        tip_dog = (
+            f"<strong>Doğrulanan Arıza — {cat_esc}</strong>"
+            f"Bu konudaki <b>{cnt_str}</b> başvurunun <b>{dog_str}</b> adedinde teknik inceleme sonucu arıza doğrulanmıştır."
+        )
+        tip_ariza = (
+            f"<strong>Arıza Oranı — {cat_esc}</strong>"
+            f"İlgili şikâyet konusunda doğrulanan arızaların bu konudaki başvuru sayısına oranıdır."
+            f"<span class='k360-tip-formula'>({dog_str} / {cnt_str}) × 100 = {ariza_str}</span>"
+        )
+        tip_ort = (
+            f"<strong>Ortalama Öncelik — {cat_esc}</strong>"
+            f"Bu şikâyet konusundaki <b>{cnt_str}</b> kaydın ortalama öncelik skorudur."
+            f"<span class='k360-tip-formula'>Ortalama Öncelik Skoru: {ort_str} / 100</span>"
+        )
+
+        body_rows.append(
+            "<tr>"
+            f'<td class="align-left col-topic"><div class="k360-tbl-tip-host tip-left"><span class="k360-topic-txt">{cat_esc}</span><div class="k360-tbl-tooltip">{tip_cat}</div></div></td>'
+            f'<td class="align-right"><div class="k360-tbl-tip-host tip-mid"><span class="k360-metric-val">{cnt_str}</span><div class="k360-tbl-tooltip">{tip_cnt}</div></div></td>'
+            f'<td class="align-right"><div class="k360-tbl-tip-host tip-mid"><span class="k360-metric-val">{pay_str}</span><div class="k360-tbl-tooltip">{tip_pay}</div></div></td>'
+            f'<td class="align-right"><div class="k360-tbl-tip-host tip-mid"><span class="k360-metric-val">{dog_str}</span><div class="k360-tbl-tooltip">{tip_dog}</div></div></td>'
+            f'<td class="align-right"><div class="k360-tbl-tip-host tip-right"><span class="k360-metric-val">{ariza_str}</span><div class="k360-tbl-tooltip">{tip_ariza}</div></div></td>'
+            f'<td class="align-right"><div class="k360-tbl-tip-host tip-right"><span class="k360-metric-val">{ort_str}</span><div class="k360-tbl-tooltip">{tip_ort}</div></div></td>'
+            "</tr>"
+        )
+
+    colgroup_html = (
+        "<colgroup>"
+        '<col style="width:28%;">'
+        '<col style="width:12.5%;">'
+        '<col style="width:14.5%;">'
+        '<col style="width:18%;">'
+        '<col style="width:13.5%;">'
+        '<col style="width:13.5%;">'
+        "</colgroup>"
+    )
+    table_html = (
+        '<div class="k360-conv-tbl-wrap">'
+        f'<table class="k360-conv-tbl">{colgroup_html}'
+        f'<thead><tr>{"".join(th_cells)}</tr></thead>'
+        f'<tbody>{"".join(body_rows)}</tbody>'
+        "</table></div>"
+    )
+    st.markdown(table_html, unsafe_allow_html=True)
+
+
+def localize_date_picker_tr():
     components.html("""<script>
     (function(){
         const doc=window.parent.document;
+        if(window.parent.__k360TrDateBound) return;
+        window.parent.__k360TrDateBound = true;
         const tr={"Date range":"Tarih Aralığı","Select...":"Seçiniz...","Past Week":"Son 1 Hafta","Past Month":"Son 1 Ay","Past 3 Months":"Son 3 Ay","Past 6 Months":"Son 6 Ay","Past Year":"Son 1 Yıl","Past 2 Years":"Son 2 Yıl","Today":"Bugün","Yesterday":"Dün"};
         function walk(r){if(!r)return;const w=doc.createTreeWalker(r,NodeFilter.SHOW_TEXT,null,false);let n;while((n=w.nextNode())){const t=n.nodeValue.trim();if(tr[t])n.nodeValue=n.nodeValue.replace(t,tr[t]);}}
-        function positionTabInfo(){
-            const marker=doc.querySelector('.k360-dash-marker');
-            if(!marker)return;
-            const holder=doc.getElementById('k360-dash-tab-info');
-            const tabList=doc.querySelector('[data-baseweb="tab-list"]');
-            if(!holder||!tabList)return;
-            const tabs=tabList.querySelectorAll('[role="tab"]');
-            if(tabs.length>=2){
-                const lastTab=tabs[tabs.length-1];
-                const leftPx=lastTab.offsetLeft+lastTab.offsetWidth+14;
-                holder.style.marginLeft=leftPx+'px';
-            }
-        }
         new MutationObserver((ms)=>{
             for(const m of ms)for(const a of m.addedNodes)if(a.nodeType===1)walk(a);
-            positionTabInfo();
         }).observe(doc.body,{childList:true,subtree:true});
-        window.parent.addEventListener('resize', positionTabInfo);
         walk(doc.body);
-        setTimeout(positionTabInfo, 50);
-        setTimeout(positionTabInfo, 250);
     })();</script>""", height=0, width=0)
 
 
@@ -207,6 +395,37 @@ def calculate_priority_scores(df_in: pd.DataFrame) -> pd.Series:
         base += min(10.0, sum(1 for k in kws if k in blob) * 2.5)
         scores.append(round(min(100.0, max(0.0, base)), 1))
     return pd.Series(scores, index=df_in.index, dtype=float)
+
+
+def calculate_nlp_scores(df_in: pd.DataFrame) -> pd.Series:
+    """Her şikâyet kaydının NLP skorunu (sentiment_score) veritabanından alır; eksik kayıt varsa NLP motoruyla hesaplar."""
+    if df_in.empty:
+        return pd.Series(dtype=float)
+
+    if "sentiment_score" in df_in.columns:
+        s = pd.to_numeric(df_in["sentiment_score"], errors="coerce")
+    else:
+        s = pd.Series([np.nan] * len(df_in), index=df_in.index, dtype=float)
+
+    missing_mask = s.isna()
+    if missing_mask.any():
+        for idx in df_in.index[missing_mask]:
+            row = df_in.loc[idx]
+            desc_blob = f"{row.get('description') or ''} {row.get('tr_description') or ''}".strip()
+            plan_blob = f"{row.get('action_plan') or ''} {row.get('tr_action_plan') or ''}".strip()
+            urg_flag = bool(row.get("urgent_return")) if "urgent_return" in df_in.columns else False
+            val_lbl = str(row.get("Şikâyet Doğruluğu") or row.get("validity") or "")
+            sc, _, _, _ = calculate_nlp_priority(
+                desc_blob,
+                str(row.get("findings") or ""),
+                str(row.get("requested") or ""),
+                urg_flag,
+                action_plan=plan_blob,
+                validity=val_lbl,
+            )
+            s.loc[idx] = sc
+
+    return s.fillna(0.0).clip(-1.0, 1.0)
 
 
 def normalize_priority_series(df_in: pd.DataFrame) -> pd.Series:
@@ -470,7 +689,7 @@ def _inject_dashboard_css():
         .k360-dash-marker { display: none; }
         [data-testid="stHeaderActionElements"] { display: none !important; }
 
-        /* Üst Başlık (Şikâyet Listesi ile Birebir Uyumlu İkonlu Tasarım) */
+        /* Üst Başlık */
         .dash-page-header {
             display: flex;
             align-items: center;
@@ -490,10 +709,7 @@ def _inject_dashboard_css():
             justify-content: center;
             color: #ffffff;
         }
-        .dash-header-badge svg {
-            width: 28px;
-            height: 28px;
-        }
+        .dash-header-badge svg { width: 28px; height: 28px; }
         .dash-header-title {
             font-size: 1.9rem !important;
             font-weight: 800 !important;
@@ -510,7 +726,67 @@ def _inject_dashboard_css():
             margin: 3px 0 0 0 !important;
         }
 
-        /* Filtre Kartı (Şikâyet Listesi İkonlu Filtre Barı İle Birebir Aynı) */
+        /* Hızlı (Lazy) Alt Çizgili Sekme Barı — Sadece Aktif Sekme Çalışır */
+        .st-key-k360_dash_tab_bar {
+            border-bottom: 1px solid rgba(100, 116, 139, 0.22) !important;
+            margin-bottom: 14px !important;
+            padding-bottom: 0 !important;
+            overflow: visible !important;
+        }
+        .st-key-k360_dash_tab_bar [data-testid="stHorizontalBlock"] {
+            flex-wrap: nowrap !important;
+            align-items: center !important;
+            gap: 20px !important;
+            width: fit-content !important;
+        }
+        .st-key-k360_dash_tab_bar [data-testid="stColumn"],
+        .st-key-k360_dash_tab_bar [data-testid="column"] {
+            flex: 0 0 auto !important;
+            width: auto !important;
+            min-width: auto !important;
+        }
+        .st-key-k360_dash_tab_bar button {
+            background: transparent !important;
+            border: none !important;
+            border-bottom: 3px solid transparent !important;
+            border-radius: 0 !important;
+            padding: 8px 2px 10px 2px !important;
+            min-height: 0 !important;
+            box-shadow: none !important;
+            white-space: nowrap !important;
+            transition: color 0.15s ease, border-color 0.15s ease !important;
+        }
+        .st-key-k360_dash_tab_bar button[kind="secondary"] p {
+            font-size: 0.96rem !important;
+            font-weight: 600 !important;
+            color: #334155 !important;
+            margin: 0 !important;
+        }
+        .st-key-k360_dash_tab_bar button[kind="secondary"]:hover p {
+            color: #0284c7 !important;
+        }
+        .st-key-k360_dash_tab_bar button[kind="primary"] {
+            border-bottom: 3px solid #0284c7 !important;
+        }
+        .st-key-k360_dash_tab_bar button[kind="primary"] p {
+            font-size: 0.96rem !important;
+            font-weight: 700 !important;
+            color: #0284c7 !important;
+            margin: 0 !important;
+        }
+        .k360-dash-tab-info-inline {
+            display: inline-flex;
+            align-items: center;
+            padding-bottom: 3px;
+        }
+        .k360-dash-tab-info-inline .kpi-tooltip {
+            left: 0;
+            right: auto;
+            width: min(340px, 84vw);
+            top: 28px;
+        }
+
+        /* Filtre Kartı */
         .st-key-dash_filter_card_sikayet,
         .st-key-dash_filter_card_ariza {
             background: #ffffff !important;
@@ -531,12 +807,7 @@ def _inject_dashboard_css():
             margin-bottom: 6px;
             line-height: 1.2;
         }
-        .dash-fld-lbl svg {
-            width: 16px;
-            height: 16px;
-            flex: 0 0 16px;
-            color: #2563eb;
-        }
+        .dash-fld-lbl svg { width: 16px; height: 16px; flex: 0 0 16px; color: #2563eb; }
         .st-key-dash_filter_card_sikayet [data-testid="stSelectbox"] [data-baseweb="select"] > div,
         .st-key-dash_filter_card_ariza [data-testid="stSelectbox"] [data-baseweb="select"] > div,
         .st-key-dash_filter_card_sikayet [data-testid="stDateInput"] [data-baseweb="input"],
@@ -572,61 +843,7 @@ def _inject_dashboard_css():
             border: 0 !important;
         }
 
-        /* Şikâyet Detayı ile Birebir Aynı Alt Çizgili Sekme (Tab) Seçici Tasarımı */
-        .block-container:has(.k360-dash-marker) [data-baseweb="tab-list"] {
-            gap: 26px !important;
-            border-bottom: 1px solid rgba(100, 116, 139, 0.22) !important;
-            margin-bottom: 14px !important;
-        }
-        .block-container:has(.k360-dash-marker) [data-baseweb="tab"] {
-            padding: 10px 0 !important;
-            background: transparent !important;
-            white-space: nowrap !important;
-            font-size: 0.96rem !important;
-            font-weight: 600 !important;
-            color: #334155 !important;
-        }
-        .block-container:has(.k360-dash-marker) [data-baseweb="tab"] p {
-            font-size: 0.96rem !important;
-            font-weight: 600 !important;
-            margin: 0 !important;
-        }
-        .block-container:has(.k360-dash-marker) [data-baseweb="tab"][aria-selected="true"],
-        .block-container:has(.k360-dash-marker) [role="tab"][aria-selected="true"],
-        .block-container:has(.k360-dash-marker) [role="tab"][aria-selected="true"] p {
-            color: #0284c7 !important;
-            font-weight: 700 !important;
-        }
-        .block-container:has(.k360-dash-marker) [data-baseweb="tab-highlight"],
-        .block-container:has(.k360-dash-marker) .react-aria-SelectionIndicator {
-            background: #0284c7 !important;
-            height: 3px !important;
-        }
-
-        /* Sekme Seçicinin Hemen Yanında Duran Hover Info İkonu */
-        #k360-dash-tab-info {
-            position: relative;
-            z-index: 200;
-            height: 0;
-            margin-left: 335px;
-            top: 9px;
-            width: fit-content;
-            pointer-events: none;
-        }
-        #k360-dash-tab-info .kpi-info-wrap {
-            position: relative;
-            top: 0;
-            right: 0;
-            pointer-events: auto;
-        }
-        #k360-dash-tab-info .kpi-tooltip {
-            left: 0;
-            right: auto;
-            width: 340px;
-            top: 28px;
-        }
-
-        /* KPI Kartları (Saf Beyaz Zemin + Kurumsal Gölge) */
+        /* KPI Kartları */
         .kpi-card {
             position: relative;
             background: #ffffff !important;
@@ -672,15 +889,25 @@ def _inject_dashboard_css():
             line-height: 1.25;
         }
 
-        /* Grafik ve Tablo Kartları (Saf Beyaz #ffffff Zemin + Kurumsal Çerçeve & Gölge) */
+        /* Grafik ve Tablo Kartları */
         [class*="st-key-dash_chart_"] {
             background: #ffffff !important;
             border: 1px solid #dbe7f7 !important;
             border-radius: 18px !important;
-            padding: 16px 20px 14px 20px !important;
+            padding: 16px 18px 14px 18px !important;
             box-shadow: 0 10px 28px rgba(15, 52, 108, 0.055) !important;
             margin-bottom: 14px !important;
+            width: 100% !important;
+            max-width: 100% !important;
+            min-width: 0 !important;
+            box-sizing: border-box !important;
             overflow: visible !important;
+        }
+        [class*="st-key-dash_chart_"] [data-testid="stMarkdownContainer"] {
+            width: 100% !important;
+            max-width: 100% !important;
+            min-width: 0 !important;
+            box-sizing: border-box !important;
         }
         [class*="st-key-dash_chart_"] [data-testid="stDataFrame"] {
             --gdg-bg-header: #e8f1fd !important;
@@ -726,17 +953,121 @@ def _inject_dashboard_css():
         }
         .kpi-tooltip strong { color: #38bdf8; display: block; margin-bottom: 4px; font-size: 12.5px; }
         .kpi-info-wrap:hover .kpi-tooltip { visibility: visible; opacity: 1; }
+        .kpi-card.kpi-first .kpi-tooltip { right: -75px; }
+
+        /* Şikâyet Konularının Arızaya Dönüşüm Özeti Tablosu */
+        .k360-conv-tbl-wrap {
+            width: 100%;
+            max-width: 100%;
+            box-sizing: border-box;
+            border: 1px solid #dfeaf8;
+            border-radius: 12px;
+            background: #ffffff;
+            overflow: visible;
+            position: relative;
+        }
+        .k360-conv-tbl {
+            width: 100%;
+            max-width: 100%;
+            box-sizing: border-box;
+            border-collapse: separate;
+            border-spacing: 0;
+            font-family: 'Inter', system-ui, -apple-system, sans-serif;
+            font-size: clamp(11px, 0.78vw, 12.3px);
+            color: #0f294d;
+            table-layout: fixed;
+        }
+        .k360-conv-tbl thead th {
+            background: #e8f1fd;
+            color: #0d264a;
+            font-weight: 750;
+            font-size: clamp(10.4px, 0.73vw, 11.5px);
+            padding: 7px 6px;
+            border-bottom: 1px solid #d5e4f7;
+            white-space: normal;
+            overflow-wrap: break-word;
+            line-height: 1.18;
+            vertical-align: middle;
+            user-select: none;
+        }
+        .k360-conv-tbl thead th:first-child { border-top-left-radius: 11px; padding-left: 10px; }
+        .k360-conv-tbl thead th:last-child { border-top-right-radius: 11px; padding-right: 10px; }
+        .k360-conv-tbl tbody td {
+            padding: 6.5px 6px;
+            border-bottom: 1px solid #ebf2fa;
+            background: #ffffff;
+            line-height: 1.28;
+            font-variant-numeric: tabular-nums;
+            transition: background-color 0.14s ease;
+            overflow: visible;
+        }
+        .k360-conv-tbl tbody td:first-child { padding-left: 10px; }
+        .k360-conv-tbl tbody td:last-child { padding-right: 10px; }
+        .k360-conv-tbl tbody tr:nth-child(even) td { background: #fbfdff; }
+        .k360-conv-tbl tbody tr:hover td { background: #f0f7ff; }
+        .k360-conv-tbl tbody tr:last-child td { border-bottom: none; }
+        .k360-conv-tbl tbody tr:last-child td:first-child { border-bottom-left-radius: 11px; }
+        .k360-conv-tbl tbody tr:last-child td:last-child { border-bottom-right-radius: 11px; }
+        .k360-conv-tbl .align-left { text-align: left; }
+        .k360-conv-tbl .align-right { text-align: right; white-space: nowrap; }
+        .k360-conv-tbl .col-topic { min-width: 0; }
+        .k360-topic-txt {
+            display: block;
+            font-weight: 600;
+            color: #162f54;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            max-width: 100%;
+        }
+        .k360-metric-val {
+            font-weight: 650;
+            color: #0f294d;
+            border-bottom: 1px dotted rgba(37, 99, 235, 0.32);
+            padding-bottom: 1px;
+            cursor: help;
+        }
+        .k360-th-lbl { display: inline; line-height: 1.24; cursor: help; max-width: 100%; }
+        .k360-th-i {
+            width: 14px; height: 14px; border-radius: 50%;
+            background: rgba(2, 132, 199, 0.14);
+            border: 1px solid rgba(2, 132, 199, 0.38);
+            color: #0284c7; font-size: 9.5px; font-weight: 800; font-family: Georgia, serif;
+            display: inline-flex; align-items: center; justify-content: center;
+            vertical-align: middle; margin-left: 3px; flex-shrink: 0;
+        }
+        .k360-tbl-tip-host { position: relative; display: inline-block; max-width: 100%; }
+        .k360-conv-tbl .col-topic .k360-tbl-tip-host { display: block; }
+        .k360-tbl-tooltip {
+            visibility: hidden; opacity: 0; width: 285px; white-space: normal;
+            background: #0f172a; color: #f8fafc; text-align: left;
+            border-radius: 10px; padding: 10px 13px;
+            position: absolute; bottom: calc(100% + 8px); z-index: 99999;
+            font-size: 11.8px; font-weight: 400; line-height: 1.48;
+            box-shadow: 0 14px 30px rgba(15, 23, 42, 0.34);
+            border: 1px solid rgba(148, 163, 184, 0.30);
+            pointer-events: none; transition: opacity 0.15s ease, visibility 0.15s ease;
+        }
+        .k360-tbl-tooltip strong { color: #38bdf8; display: block; margin-bottom: 4px; font-size: 12.2px; font-weight: 750; }
+        .k360-tip-formula {
+            display: block; margin-top: 6px; padding: 5px 8px; border-radius: 7px;
+            background: rgba(30, 41, 59, 0.92); border: 1px solid rgba(56, 189, 248, 0.28);
+            color: #e0f2fe; font-family: 'Consolas', 'Segoe UI', monospace;
+            font-size: 11.2px; font-weight: 700; line-height: 1.38;
+        }
+        .k360-tbl-tip-host.tip-left .k360-tbl-tooltip { left: 0; right: auto; }
+        .k360-tbl-tip-host.tip-mid .k360-tbl-tooltip { left: 50%; transform: translateX(-50%); }
+        .k360-tbl-tip-host.tip-right .k360-tbl-tooltip { right: 0; left: auto; }
+        .k360-tbl-tip-host:hover .k360-tbl-tooltip { visibility: visible; opacity: 1; }
+        .k360-tbl-tip-host:hover .k360-th-i { background: #0284c7; color: #ffffff; border-color: #0369a1; }
 
         .aligned-section-header {
             display: flex; align-items: center; justify-content: space-between;
             gap: 8px; margin: 0 0 6px 0; min-height: 26px;
         }
-        .aligned-section-title {
-            font-size: 0.98rem; font-weight: 700; color: var(--text-color);
-            margin: 0; line-height: 1.3;
-        }
+        .aligned-section-title { font-size: 0.98rem; font-weight: 700; color: var(--text-color); margin: 0; line-height: 1.3; }
 
-        /* Kelime Bulutu Kutusu (Zenginleştirilmiş Çoklu Kavram Görünümü) */
+        /* Kelime Bulutu Kutusu */
         .wordcloud-box {
             background: linear-gradient(180deg, #f8fbff 0%, #f2f7fe 100%);
             border: 1px solid #dce8f7;
@@ -750,11 +1081,8 @@ def _inject_dashboard_css():
         }
         .wc-chip {
             display: inline-flex; align-items: baseline; gap: 4px;
-            background: #ffffff;
-            border: 1px solid #d8e5f5;
-            border-radius: 999px;
-            padding: 3.5px 10px;
-            font-family: 'Inter', system-ui, sans-serif;
+            background: #ffffff; border: 1px solid #d8e5f5; border-radius: 999px;
+            padding: 3.5px 10px; font-family: 'Inter', system-ui, sans-serif;
             box-shadow: 0 1px 4px rgba(15, 38, 74, 0.035);
             transition: transform 0.15s ease, box-shadow 0.15s ease, border-color 0.15s ease;
             cursor: default; user-select: none;
@@ -845,7 +1173,7 @@ def _inject_dashboard_css():
         .bento-col-left .bento-hover-tooltip { left: 10px; transform: none; top: 55px; bottom: auto; }
         .bento-card:hover .bento-hover-tooltip { visibility: visible; opacity: 1; }
 
-        /* Şikâyet Listesi ile Uyumlu Yumuşak Kurumsal Zemin ve Filtre Kutuları */
+        /* Kurumsal Zemin ve Filtre Kutuları */
         [data-testid="stAppViewContainer"]:has(.k360-dash-marker) {
             background:
                 radial-gradient(ellipse 68% 48% at 88% 4%, rgba(203, 224, 252, 0.48) 0%, rgba(230, 241, 254, 0.20) 52%, transparent 78%),
@@ -864,11 +1192,20 @@ def _inject_dashboard_css():
             border-radius: 16px !important;
             box-shadow: 0 6px 22px rgba(15, 52, 108, 0.045) !important;
         }
+        @media (max-width: 900px) {
+            .bento-treemap-wrap {
+                grid-template-columns: 1fr 1fr !important;
+                height: auto !important;
+                max-height: none !important;
+                min-height: 260px;
+            }
+            .bento-col-left { grid-column: 1 / -1; min-height: 105px; }
+        }
     </style>""", unsafe_allow_html=True)
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def _prepare_common_dataframe_cached(cache_token, saved_models_tuple, all_models_tuple, wc_ver="v2"):
+def _prepare_common_dataframe_cached(cache_token, saved_models_tuple, all_models_tuple, wc_ver="v4"):
     df = complaints()
     products = ["Tüm Ürünler"] + list(saved_models_tuple)
 
@@ -889,6 +1226,7 @@ def _prepare_common_dataframe_cached(cache_token, saved_models_tuple, all_models
         fnds = df["findings"].fillna("").astype(str).tolist() if "findings" in df.columns else [""] * len(df)
         mvals = df["validity"].fillna("").astype(str).tolist() if "validity" in df.columns else [""] * len(df)
         df["Şikâyet Doğruluğu"] = [_classify_validity_cached(p, f, mv) for p, f, mv in zip(plans, fnds, mvals)]
+        df["_is_dogru"] = (df["Şikâyet Doğruluğu"] == "Şikâyet Doğru").astype(int)
         df = annotate_failures(df)
         df["Hata Nedeni"] = df["Alt Arıza Türü"]
         prods = df["product"].fillna("").astype(str).tolist() if "product" in df.columns else [""] * len(df)
@@ -900,6 +1238,7 @@ def _prepare_common_dataframe_cached(cache_token, saved_models_tuple, all_models
         if "Diğer" in df["Ürün Grubu"].values:
             products.append("Diğer")
         df["_priority_score"] = calculate_priority_scores(df)
+        df["_nlp_score"] = calculate_nlp_scores(df)
         df["_norm_priority"] = normalize_priority_series(df)
         df["_sym_cat"] = _assign_complaint_symptom_labels(df)
         df["_wc_tags"] = _extract_row_wc_tags(df)
@@ -911,7 +1250,7 @@ def _prepare_common_dataframe():
     saved_models = tuple(get_saved_models())
     all_models = tuple(get_model_numbers(include_inactive=True))
     df, products, min_date, max_date = _prepare_common_dataframe_cached(
-        get_complaints_cache_token(), saved_models, all_models, wc_ver="v2"
+        get_complaints_cache_token(), saved_models, all_models, wc_ver="v4"
     )
     return df, list(products), min_date, max_date
 
@@ -986,20 +1325,18 @@ def _render_sikayet_tab(df: pd.DataFrame, products: list, min_date: date, max_da
     start_date, end_date = _parse_date_range(selected_dates, min_date, max_date)
     time_label = f"{start_date.strftime('%d.%m.%Y')} – {end_date.strftime('%d.%m.%Y')}"
 
-    filtered = df.copy()
+    date_scoped_df = df
     if start_date > min_date or end_date < max_date:
-        filtered = filtered[filtered["_dt"].notna() & (filtered["_dt"].dt.date >= start_date) & (filtered["_dt"].dt.date <= end_date)]
-
-    date_scoped_df = filtered.copy()
-    if selected_product != "Tüm Ürünler":
-        filtered = filtered[filtered["Ürün Grubu"] == selected_product]
+        date_scoped_df = date_scoped_df[date_scoped_df["_dt"].notna() & (date_scoped_df["_dt"].dt.date >= start_date) & (date_scoped_df["_dt"].dt.date <= end_date)]
     if prio_filter != "Tüm Öncelikler":
-        filtered = filtered[filtered["_norm_priority"] == prio_filter]
+        date_scoped_df = date_scoped_df[date_scoped_df["_norm_priority"] == prio_filter]
     val_code = val_map[val_filter_lbl]
     if val_code == "PENDING":
-        filtered = filtered[~filtered["Şikâyet Doğruluğu"].isin(["Şikâyet Doğru", "Şikâyet Yanlış"])]
+        date_scoped_df = date_scoped_df[~date_scoped_df["Şikâyet Doğruluğu"].isin(["Şikâyet Doğru", "Şikâyet Yanlış"])]
     elif val_code != "ALL":
-        filtered = filtered[filtered["Şikâyet Doğruluğu"] == val_code]
+        date_scoped_df = date_scoped_df[date_scoped_df["Şikâyet Doğruluğu"] == val_code]
+
+    filtered = date_scoped_df if selected_product == "Tüm Ürünler" else date_scoped_df[date_scoped_df["Ürün Grubu"] == selected_product]
 
     if filtered.empty:
         st.info(f"Seçilen filtrelerde ({time_label}) görüntülenecek müşteri şikâyeti bulunmuyor.")
@@ -1007,7 +1344,7 @@ def _render_sikayet_tab(df: pd.DataFrame, products: list, min_date: date, max_da
 
     manufacturer = _resolve_manufacturer(filtered, selected_product)
     total_complaints = len(filtered)
-    dogru_count = int((filtered["Şikâyet Doğruluğu"] == "Şikâyet Doğru").sum())
+    dogru_count = int(filtered["_is_dogru"].sum())
     yanlis_count = int((filtered["Şikâyet Doğruluğu"] == "Şikâyet Yanlış").sum())
     bekleyen_count = total_complaints - (dogru_count + yanlis_count)
     kritik_yuksek_cnt = int(filtered["_norm_priority"].isin(["Kritik", "Yüksek"]).sum())
@@ -1019,9 +1356,15 @@ def _render_sikayet_tab(df: pd.DataFrame, products: list, min_date: date, max_da
     ky_pct = (kritik_yuksek_cnt / total_complaints * 100.0) if total_complaints else 0.0
     genel_pay_pct = (total_complaints / all_system_total * 100.0) if all_system_total else 0.0
 
-    k1, k2, k3, k4, k5 = st.columns(5)
+    show_ky_kpi = prio_filter in ("Tüm Öncelikler", "Kritik", "Yüksek")
+    if show_ky_kpi:
+        k1, k2, k3, k4, k5 = st.columns(5)
+    else:
+        k1, k2, k4, k5 = st.columns(4)
+        k3 = None
+
     k1.markdown(
-        f'<div class="kpi-card accent-indigo">'
+        f'<div class="kpi-card accent-indigo kpi-first">'
         f'<div class="kpi-info-wrap"><span class="kpi-info-icon">i</span>'
         f'<div class="kpi-tooltip"><strong>Üretici / Kapsam</strong>Seçili ürün filtresine ait üretici firma ve model kapsamını gösterir.</div></div>'
         f'<div class="kpi-title">Üretici / Kapsam</div>'
@@ -1035,34 +1378,35 @@ def _render_sikayet_tab(df: pd.DataFrame, products: list, min_date: date, max_da
         f'<div class="kpi-tooltip"><strong>Toplam Şikâyet</strong>Müşteri veya klinikler tarafından iletilen toplam başvuru sayısıdır. Sistemdeki tüm kayıtların <b>{format_pct_tr(genel_pay_pct)}</b>\'ini oluşturur.</div></div>'
         f'<div class="kpi-title">Toplam Şikâyet</div>'
         f'<div class="kpi-value text-blue">{format_int_tr(total_complaints)}</div>'
-        f'<div class="kpi-sub">Genel havuzun {format_pct_tr(genel_pay_pct)} payı</div></div>',
+        f'<div class="kpi-sub">Sistemdeki Tüm Şikâyetlere Oranı: {format_pct_tr(genel_pay_pct)}</div></div>',
         unsafe_allow_html=True,
     )
-    k3.markdown(
-        f'<div class="kpi-card accent-red">'
-        f'<div class="kpi-info-wrap"><span class="kpi-info-icon">i</span>'
-        f'<div class="kpi-tooltip"><strong>Kritik ve Yüksek Öncelik</strong>Klinik risk ve aciliyet değerlendirmesine göre Kritik veya Yüksek öncelik sınıfındaki şikâyet sayısı ve ortalama öncelik puanı.</div></div>'
-        f'<div class="kpi-title">Kritik & Yüksek Öncelik</div>'
-        f'<div class="kpi-value text-red">{format_int_tr(kritik_yuksek_cnt)}</div>'
-        f'<div class="kpi-sub text-red">{format_pct_tr(ky_pct)} · Ort. Skor: {avg_prio_score:.1f}/100</div></div>',
-        unsafe_allow_html=True,
-    )
+    if k3 is not None:
+        k3.markdown(
+            f'<div class="kpi-card accent-red">'
+            f'<div class="kpi-info-wrap"><span class="kpi-info-icon">i</span>'
+            f'<div class="kpi-tooltip"><strong>Kritik ve Yüksek Öncelik</strong>Klinik risk ve aciliyet değerlendirmesine göre Kritik veya Yüksek öncelik sınıfındaki şikâyet sayısı ve ortalama öncelik puanı.</div></div>'
+            f'<div class="kpi-title">Kritik & Yüksek Öncelik</div>'
+            f'<div class="kpi-value text-red">{format_int_tr(kritik_yuksek_cnt)}</div>'
+            f'<div class="kpi-sub text-red">{format_pct_tr(ky_pct)} · Ort. Skor: {avg_prio_score:.1f}/100</div></div>',
+            unsafe_allow_html=True,
+        )
     k4.markdown(
         f'<div class="kpi-card accent-orange">'
         f'<div class="kpi-info-wrap"><span class="kpi-info-icon">i</span>'
         f'<div class="kpi-tooltip"><strong>Doğrulanan Şikâyet</strong>Teknik inceleme sonunda ürün kaynaklı arıza olduğu teyit edilen haklı şikâyetler ({format_int_tr(dogru_count)} / {format_int_tr(total_complaints)}).</div></div>'
         f'<div class="kpi-title">Doğrulanan Şikâyet</div>'
         f'<div class="kpi-value text-orange">{format_int_tr(dogru_count)}</div>'
-        f'<div class="kpi-sub text-orange">{format_pct_tr(dogru_pct)} Arıza Onaylı</div></div>',
+        f'<div class="kpi-sub text-orange">Toplam Şikâyete Oranı: {format_pct_tr(dogru_pct)}</div></div>',
         unsafe_allow_html=True,
     )
     k5.markdown(
         f'<div class="kpi-card accent-green">'
         f'<div class="kpi-info-wrap"><span class="kpi-info-icon">i</span>'
-        f'<div class="kpi-tooltip"><strong>Yersiz ve İnceleme Bekleyen</strong>Testlerde ürün kusuru saptanmayan ({format_int_tr(yanlis_count)}) ve incelemesi süren ({format_int_tr(bekleyen_count)}) başvurular.</div></div>'
-        f'<div class="kpi-title">Yersiz / Bekleyen</div>'
+        f'<div class="kpi-tooltip"><strong>Yanlış Bildirim ve İnceleme Bekleyen</strong>Testlerde ürün kusuru saptanmayan ({format_int_tr(yanlis_count)}) ve incelemesi süren ({format_int_tr(bekleyen_count)}) başvurular.</div></div>'
+        f'<div class="kpi-title">YANLIŞ BİLDİRİM / BEKLEYEN </div>'
         f'<div class="kpi-value text-green">{format_int_tr(yanlis_count)} <span style="font-size:15px;color:#94a3b8;">/ {format_int_tr(bekleyen_count)}</span></div>'
-        f'<div class="kpi-sub">{format_pct_tr(yanlis_pct)} Hata Yok · {format_pct_tr(bekleyen_pct)} Bekleyen</div></div>',
+        f'<div class="kpi-sub">{format_pct_tr(yanlis_pct)} Yanlış Bildirim· {format_pct_tr(bekleyen_pct)} Bekleyen</div></div>',
         unsafe_allow_html=True,
     )
 
@@ -1115,7 +1459,7 @@ def _render_sikayet_tab(df: pd.DataFrame, products: list, min_date: date, max_da
             )
             val_order = [
                 ("Şikâyet Doğru", "Doğrulanan Arıza", "#ea580c"),
-                ("Şikâyet Yanlış", "Yersiz / Hata Yok", "#16a34a"),
+                ("Şikâyet Yanlış", "Yanlış Bildirim", "#16a34a"),
                 ("İnceleme Yapılıyor", "Teknik İncelemede", "#0284c7"),
                 ("Çözüm Belirtilmemiş", "Rapor Bekleniyor", "#94a3b8"),
             ]
@@ -1191,42 +1535,36 @@ def _render_sikayet_tab(df: pd.DataFrame, products: list, min_date: date, max_da
     r3_c1, r3_c2 = st.columns([1.0, 1.15], gap="medium")
     with r3_c1:
         with st.container(key="dash_chart_s5"):
-            render_section_header(
-                "Ürün Bazlı Ortalama Öncelik Skoru",
-                "Ürün Bazlı Ortalama Öncelik Skoru",
-                "Ürün modellerinin kritiklik düzeyi, aciliyet tonu ve doğrulanan bulgulara göre 100 üzerinden ortalama öncelik puanını karşılaştırır."
-            )
             compare_base = date_scoped_df if not date_scoped_df.empty else filtered
-            prod_scores = compare_base.groupby("Ürün Grubu", as_index=False).agg(
+            prod_scores_all = compare_base.groupby("Ürün Grubu", as_index=False).agg(
                 Ortalama_Skor=("_priority_score", "mean"),
+                Ortalama_NLP=("_nlp_score", "mean"),
                 Vaka_Sayisi=("id", "count"),
             )
-            prod_scores["Ortalama_Skor"] = prod_scores["Ortalama_Skor"].round(1)
+            prod_scores_all["Ortalama_Skor"] = prod_scores_all["Ortalama_Skor"].round(1)
             target_focus = selected_product if selected_product != "Tüm Ürünler" else ""
-            prod_scores = prod_scores.sort_values(by=["Vaka_Sayisi", "Ortalama_Skor"], ascending=[False, False])
-            if len(prod_scores) > 6:
-                top6 = prod_scores.head(6).copy()
-                if target_focus and target_focus in prod_scores["Ürün Grubu"].values and target_focus not in top6["Ürün Grubu"].values:
-                    top6 = pd.concat([prod_scores[prod_scores["Ürün Grubu"] == target_focus], top6.iloc[:5]], ignore_index=True)
-                prod_scores = top6
+
+            render_section_header(
+                "Ürün Bazlı Ortalama Öncelik Skoru",
+                "Ürün Bazlı Ortalama Öncelik Skoru ve NLP Değeri",
+                "En çok şikâyet alan ürünleri ortalama öncelik skoruna göre karşılaştırır. "
+                "Çubukların veya skorların üzerine gelerek ilgili ürüne ait <b>Ortalama Öncelik Skoru</b>, "
+                "<b>Ortalama NLP Skoru</b> (-1 negatif / 0 nötr / +1 pozitif) ve <b>Şikâyet Sayısı</b> değerlerini görebilirsiniz."
+            )
+
+            prod_scores = prod_scores_all.sort_values(by=["Vaka_Sayisi", "Ortalama_Skor"], ascending=[False, False])
+            if len(prod_scores) > 5:
+                top5 = prod_scores.head(5).copy()
+                if target_focus and target_focus in prod_scores["Ürün Grubu"].values and target_focus not in top5["Ürün Grubu"].values:
+                    top5 = pd.concat([prod_scores[prod_scores["Ürün Grubu"] == target_focus], top5.iloc[:4]], ignore_index=True)
+                prod_scores = top5
             prod_scores = prod_scores.sort_values(by="Ortalama_Skor", ascending=True).reset_index(drop=True)
             if not prod_scores.empty:
-                fig_prio_bars = go.Figure(go.Bar(
-                    x=prod_scores["Ortalama_Skor"], y=prod_scores["Ürün Grubu"], orientation="h",
-                    customdata=prod_scores["Vaka_Sayisi"],
-                    text=[f"{s:.1f} ({format_int_tr(c)})" for s, c in zip(prod_scores["Ortalama_Skor"], prod_scores["Vaka_Sayisi"])],
-                    textposition="outside", cliponaxis=False,
-                    marker=dict(
-                        color=["#1d4ed8" if p == target_focus else "#0284c7" for p in prod_scores["Ürün Grubu"]],
-                        cornerradius=4,
-                    ),
-                    hovertemplate="Model: <b>%{y}</b><br>Ortalama Öncelik Skoru: <b>%{x:.1f} / 100</b><br>Şikâyet Adedi: <b>%{customdata}</b><extra></extra>",
-                ))
-                fig_prio_bars.update_layout(
-                    height=255, margin=dict(l=8, r=90, t=8, b=8),
-                    plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)",
-                    xaxis=dict(title="", range=[0, 115], showgrid=True, gridcolor="rgba(148,163,184,0.22)", zeroline=False),
-                    yaxis=dict(title="", showgrid=False, automargin=True),
+                fig_prio_bars = _build_product_priority_figure(
+                    prod_scores,
+                    target_focus=target_focus,
+                    chart_height=276,
+                    show_x_title=False,
                 )
                 st.plotly_chart(fig_prio_bars, use_container_width=True)
             else:
@@ -1236,28 +1574,19 @@ def _render_sikayet_tab(df: pd.DataFrame, products: list, min_date: date, max_da
         with st.container(key="dash_chart_s6"):
             render_section_header(
                 "Şikâyet Konularının Arızaya Dönüşüm Özeti",
-                "Şikâyet – Arıza Dönüşüm Tablosu",
-                "Her bir müşteri şikâyet kategorisindeki başvuru sayısını ve bunların yüzde kaçının gerçek teknik arıza olarak doğrulandığını gösterir."
+                "Şikâyet – Arıza Dönüşüm Hesaplama Mantığı",
+                "Her şikâyet konusundaki başvuruların ne kadarının teknik incelemede gerçek arıza olarak doğrulandığını gösterir.<br><br>"
+                "• <b>Başvuru Payı</b> = (Konu Başvurusu / Toplam Başvuru) × 100<br>"
+                "• <b>Arıza Oranı</b> = (Doğrulanan Arıza / Konu Başvurusu) × 100<br>"
+                "• <b>Ort. Öncelik</b> = Konudaki kayıtların ortalama öncelik skoru<br>"
+                "<i>Detaylı hesaplama için tablo başlıklarının veya değerlerin üzerine gelin.</i>"
             )
-            sym_df = filtered.copy()
-            sym_df["_sym_cat"] = _assign_complaint_symptom_labels(sym_df)
-            summary_tbl = sym_df.groupby("_sym_cat", as_index=False).agg(
+            summary_tbl = filtered.groupby("_sym_cat", as_index=False).agg(
                 Sikayet_Sayisi=("id", "count"),
-                Dogrulanan=("Şikâyet Doğruluğu", lambda s: int((s == "Şikâyet Doğru").sum())),
+                Dogrulanan=("_is_dogru", "sum"),
                 Ort_Skor=("_priority_score", "mean"),
             ).sort_values("Sikayet_Sayisi", ascending=False).head(8)
-            summary_tbl["Pay"] = summary_tbl["Sikayet_Sayisi"].map(lambda c: format_pct_tr(c / total_complaints * 100.0, 1))
-            summary_tbl["Arıza Oranı"] = [
-                format_pct_tr((d / c * 100.0) if c else 0.0, 1)
-                for d, c in zip(summary_tbl["Dogrulanan"], summary_tbl["Sikayet_Sayisi"])
-            ]
-            summary_tbl["Ort. Öncelik"] = summary_tbl["Ort_Skor"].round(1)
-            display_tbl = summary_tbl.rename(columns={
-                "_sym_cat": "Şikâyet Konusu",
-                "Sikayet_Sayisi": "Başvuru",
-                "Dogrulanan": "Doğrulanan Arıza",
-            })[["Şikâyet Konusu", "Başvuru", "Pay", "Doğrulanan Arıza", "Arıza Oranı", "Ort. Öncelik"]]
-            st.dataframe(display_tbl, use_container_width=True, hide_index=True, height=255)
+            render_symptom_conversion_table(summary_tbl, total_complaints)
 
 
 # ============================================================================
@@ -1321,7 +1650,7 @@ def _render_ariza_tab(df: pd.DataFrame, products: list, min_date: date, max_date
     start_date, end_date = _parse_date_range(selected_dates, min_date, max_date)
     time_label = f"{start_date.strftime('%d.%m.%Y')} – {end_date.strftime('%d.%m.%Y')}"
 
-    base_df = df.copy()
+    base_df = df
     if start_date > min_date or end_date < max_date:
         base_df = base_df[base_df["_dt"].notna() & (base_df["_dt"].dt.date >= start_date) & (base_df["_dt"].dt.date <= end_date)]
     if selected_product != "Tüm Ürünler":
@@ -1387,7 +1716,7 @@ def _render_ariza_tab(df: pd.DataFrame, products: list, min_date: date, max_date
     )
 
     total_cases = len(kpi_df)
-    confirmed_faults = int((kpi_df["Şikâyet Doğruluğu"] == "Şikâyet Doğru").sum())
+    confirmed_faults = int(kpi_df["_is_dogru"].sum())
     confirmed_pct = (confirmed_faults / total_cases * 100.0) if total_cases else 0.0
 
     kpi_findings_exploded = kpi_df[["id", "_failure_labels"]].explode("_failure_labels").dropna()
@@ -1408,7 +1737,7 @@ def _render_ariza_tab(df: pd.DataFrame, products: list, min_date: date, max_date
 
     ak1, ak2, ak3, ak4, ak5 = st.columns(5)
     ak1.markdown(
-        f'<div class="kpi-card accent-indigo">'
+        f'<div class="kpi-card accent-indigo kpi-first">'
         f'<div class="kpi-info-wrap"><span class="kpi-info-icon">i</span>'
         f'<div class="kpi-tooltip"><strong>Üretici / Kapsam</strong>İncelenen ürün modeline ait üretici firma ve seçili teknik kapsamı gösterir.</div></div>'
         f'<div class="kpi-title">Üretici / Kapsam</div>'
@@ -1536,7 +1865,7 @@ def _render_ariza_tab(df: pd.DataFrame, products: list, min_date: date, max_date
             ft_df = kpi_df[kpi_df["_ym"] != "NaT"]
             if not ft_df.empty:
                 all_m = ft_df.groupby("_ym").size().rename("Toplam")
-                conf_m = ft_df[ft_df["Şikâyet Doğruluğu"] == "Şikâyet Doğru"].groupby("_ym").size().rename("Dogrulanan")
+                conf_m = ft_df[ft_df["_is_dogru"] == 1].groupby("_ym").size().rename("Dogrulanan")
                 m_df = pd.concat([all_m, conf_m], axis=1).fillna(0).reset_index().rename(columns={"_ym": "Ay"}).sort_values("Ay")
                 m_df["Ay_TR"] = m_df["Ay"].map(format_ym_turkish)
                 fig_ft = go.Figure()
@@ -1647,7 +1976,7 @@ def _render_ariza_tab(df: pd.DataFrame, products: list, min_date: date, max_date
         )
         st.plotly_chart(fig_pareto, use_container_width=True)
 
-    # SATIR 4: Sınıflandırma Kanıt Kaynağı & Kök Neden Durumu (Görsel Sütun Grafikler)
+    # SATIR 4: Sınıflandırma Kanıt Kaynağı & Kök Neden Durumu
     a4_c1, a4_c2 = st.columns(2, gap="medium")
     with a4_c1:
         with st.container(key="dash_chart_a6"):
@@ -1705,7 +2034,7 @@ def _render_ariza_tab(df: pd.DataFrame, products: list, min_date: date, max_date
 def render(mode: str = "sikayet"):
     _inject_dashboard_css()
     st.markdown('<span class="k360-dash-marker"></span>', unsafe_allow_html=True)
-    localize_and_align_tab_info()
+    localize_date_picker_tr()
 
     df, products, min_date, max_date = _prepare_common_dataframe()
 
@@ -1729,22 +2058,40 @@ def render(mode: str = "sikayet"):
         st.info("Sistemde henüz analiz edilecek kayıt bulunmuyor. Veri Aktarımı sayfasından veri ekleyebilir veya modelleri güncelleyebilirsiniz.")
         return
 
-    st.markdown(
-        '<div id="k360-dash-tab-info">'
-        '<div class="kpi-info-wrap chart-info-inline">'
-        '<span class="kpi-info-icon">i</span>'
-        '<div class="kpi-tooltip">'
-        '<strong>Şikâyet ve Teknik Arıza Ayrımı</strong>'
-        '<b>Müşteri Şikâyetleri:</b> Müşteri ve kliniklerin ilettiği bildirimleri, beyan edilen semptom konularını, öncelik düzeyini ve doğrulama sonuçlarını gösterir. Her şikâyet teknik bir arıza olmayabilir.<br><br>'
-        '<b>Teknik Arıza Analizi:</b> Üretici ve servis incelemelerinde tespit edilen somut arıza modlarını, kök neden durumlarını ve 80/20 Pareto analizini ayrı olarak sunar.'
-        '</div></div></div>',
-        unsafe_allow_html=True,
-    )
+    if "dash_active_tab" not in st.session_state:
+        st.session_state["dash_active_tab"] = "ariza" if mode == "ariza" else "sikayet"
 
-    tab_sikayet, tab_ariza = st.tabs(["Müşteri Şikâyetleri", "Teknik Arıza Analizi"])
+    active_dash_tab = st.session_state["dash_active_tab"]
 
-    with tab_sikayet:
+    with st.container(key="k360_dash_tab_bar"):
+        tb1, tb2, tb_info = st.columns([1.0, 1.0, 0.3], gap="small")
+        if tb1.button(
+            "Müşteri Şikâyetleri",
+            key="btn_dash_tab_sikayet",
+            type="primary" if active_dash_tab == "sikayet" else "secondary",
+        ):
+            st.session_state["dash_active_tab"] = "sikayet"
+            st.rerun()
+        if tb2.button(
+            "Teknik Arıza Analizi",
+            key="btn_dash_tab_ariza",
+            type="primary" if active_dash_tab == "ariza" else "secondary",
+        ):
+            st.session_state["dash_active_tab"] = "ariza"
+            st.rerun()
+        tb_info.markdown(
+            '<div class="k360-dash-tab-info-inline">'
+            '<div class="kpi-info-wrap chart-info-inline">'
+            '<span class="kpi-info-icon">i</span>'
+            '<div class="kpi-tooltip">'
+            '<strong>Şikâyet ve Teknik Arıza Ayrımı</strong>'
+            '<b>Müşteri Şikâyetleri:</b> Müşteri ve kliniklerin ilettiği bildirimleri, beyan edilen semptom konularını, öncelik düzeyini ve doğrulama sonuçlarını gösterir. Her şikâyet teknik bir arıza olmayabilir.<br><br>'
+            '<b>Teknik Arıza Analizi:</b> Üretici ve servis incelemelerinde tespit edilen somut arıza modlarını, kök neden durumlarını ve 80/20 Pareto analizini ayrı olarak sunar.'
+            '</div></div></div>',
+            unsafe_allow_html=True,
+        )
+
+    if active_dash_tab == "sikayet":
         _render_sikayet_tab(df, products, min_date, max_date)
-
-    with tab_ariza:
+    else:
         _render_ariza_tab(df, products, min_date, max_date)

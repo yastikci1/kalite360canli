@@ -316,7 +316,7 @@ def render():
             '<span class="mgmt-info-wrap"><span class="mgmt-info-icon">i</span>'
             '<span class="mgmt-info-tip"><strong class="h">Kullanıcı Yetki Rolleri</strong>'
             '• <b>Müşteri Hizmetleri:</b> Şikâyet kaydı oluşturma ve görüntüleme.<br>'
-            '• <b>Kalite:</b> İnceleme, DÖF aksiyon yönetimi, FR-66 raporlama ve kayıt silme.<br>'
+            '• <b>Kalite:</b> İnceleme, DÖF aksiyon yönetimi, Raporlama ve kayıt silme.<br>'
             '• <b>Yönetici:</b> Tüm sistem, e-posta bildirimleri, veri bakımı ve kullanıcı yönetimi.'
             '</span></span></div>'
             '<p class="yn-sec-sub">Yeni personel hesabı açabilir veya mevcut kullanıcıların yetki rolünü ve şifresini güncelleyebilirsiniz.</p></div></div>',

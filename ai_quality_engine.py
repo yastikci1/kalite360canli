@@ -1,7 +1,5 @@
 from failure_classifier import (classify_failure, annotate_failures, resolve_smart_root_cause, extract_root_cause, FAILURE_GROUPS, ALL_SUBTYPES, SUBTYPE_TO_GROUP, UNKNOWN_SUBTYPE, filter_failures, detect_failure_filter)
-import json
 import re
-import base64
 import io
 import os
 import sys
@@ -10,7 +8,9 @@ from datetime import datetime, date, timedelta
 import pandas as pd
 import streamlit as st
 from db import db, complaints, get_complaint, actions, add_action, log
-from utils import classify_validity
+from utils import _classify_validity_cached
+
+_QE_TABLES_READY = False
 
 
 # --- 1. YARDIMCI METİN VE MODEL ÇÖZÜMLEYİCİLER ---
@@ -23,11 +23,11 @@ def extract_failure_mode(complaint_text: str, analysis_text: str = "") -> str:
 def determine_complaint_validity(analysis_text: str) -> str:
     if not analysis_text or len(str(analysis_text).strip()) < 10:
         return "İnceleme Yapılıyor"
-        
+
     t = str(analysis_text).lower()
     if "medtronic submits this report" in t:
         t = t.split("medtronic submits this report")[0]
-        
+
     if any(k in t for k in ["not returned", "no device was returned", "cihaz iade edilmedi", "waiting for return"]):
         return "İnceleme Yapılıyor (Cihaz Bekleniyor)"
     if any(k in t for k in ["inadequate preventive maintenance", "user error", "misuse", "improper maintenance", "kullanıcı hatası", "bakım eksikliği"]):
@@ -36,7 +36,7 @@ def determine_complaint_validity(analysis_text: str) -> str:
         return "Haklı Şikâyet (Doğrulandı)"
     if any(k in t for k in ["could not reproduce", "not duplicated", "no fault found", "tekrarlanamadı", "hataya rastlanmadı"]):
         return "Doğrulanamadı (Arıza Tekrarlanmadı)"
-        
+
     return "İnceleme Yapılıyor"
 
 
@@ -53,6 +53,9 @@ def _is_valid_text(val) -> bool:
 
 
 def init_quality_engine_tables():
+    global _QE_TABLES_READY
+    if _QE_TABLES_READY:
+        return
     with db() as conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS capa_drafts (
@@ -72,6 +75,7 @@ def init_quality_engine_tables():
             )
         """)
         conn.commit()
+    _QE_TABLES_READY = True
 
 
 # --- 2. VERİTABANI ÖRÜNTÜ TARAMA VE BENZER ŞİKÂYET ANALİZİ ---
@@ -80,10 +84,12 @@ def scan_similar_complaints(model_query: str = "", failure_query: str = "", base
     if df.empty:
         return {"empty": True, "count": 0}
 
-    df = df.copy()
     df = annotate_failures(df)
     df["Hata_Modu"] = df["Alt Arıza Türü"]
-    df["Dogruluk"] = df.apply(classify_validity, axis=1)
+    plans_l = df["action_plan"].fillna("").astype(str).tolist() if "action_plan" in df.columns else [""] * len(df)
+    fnds_l = df["findings"].fillna("").astype(str).tolist() if "findings" in df.columns else [""] * len(df)
+    mvals_l = df["validity"].fillna("").astype(str).tolist() if "validity" in df.columns else [""] * len(df)
+    df["Dogruluk"] = [_classify_validity_cached(p, f, mv) for p, f, mv in zip(plans_l, fnds_l, mvals_l)]
 
     target_model = (model_query or "").strip().upper()
     target_failure = (failure_query or "").strip()
@@ -349,7 +355,6 @@ def generate_capa_or_8d_draft(
     owner = str(complaint_row.get("owner") or "Kalite Güvence Ekibi")
 
     desc = str(complaint_row.get("tr_description") or complaint_row.get("description") or "Açıklama girilmemiş").strip()
-    findings = str(complaint_row.get("findings") or "").strip()
     root_cause = str(complaint_row.get("root_cause") or "").strip()
     action_plan = str(complaint_row.get("tr_action_plan") or complaint_row.get("action_plan") or "").strip()
 
@@ -407,7 +412,7 @@ def generate_capa_or_8d_draft(
 * **D7 — Tekrar Oluşmasını Önleyici Faaliyetler (Sistemik Önleme):**
   - Benzer ürün ailesindeki (`{product[:18]}`) Proses FMEA (PFMEA) ve Kontrol Planı dokümanlarının güncellenmesi, operatör/servis bülteni yayınlanması.
 * **D8 — Kapanış Kriterleri ve Takdir:**
-  - Kök neden kanıt raporunun, doğrulama test sonuçlarının ve FR-66 formunun Kalite Güvence onayıyla arşivlenmesi.
+  - Kök neden kanıt raporunun, doğrulama test sonuçlarının ve soruşturma raporunun Kalite Güvence onayıyla arşivlenmesi.
 
 ---
 *ℹ️ Standart Referans Notu: Bu taslak ISO 10002 ve ISO 13485 CAPA ilkelerinden yararlanılarak hazırlanmıştır.*"""
@@ -506,7 +511,8 @@ def approve_and_commit_capa(cid: int, title: str, assignee: str, due_date_str: s
     return rec_id
 
 
-# --- 5. PDF VE EXCEL DÖF RAPOR DIŞA AKTARMA MOTORLARI ---
+# --- 5. PDF VE EXCEL DÖF RAPOR DIŞA AKTARMA MOTORLARI (ÖNBELLEKLİ) ---
+@st.cache_data(ttl=300, show_spinner=False)
 def build_dof_pdf(complaint_no, format_type, title, dept, due_date, text_content):
     try:
         import reportlab
@@ -515,7 +521,7 @@ def build_dof_pdf(complaint_no, format_type, title, dept, due_date, text_content
 
     from reportlab.lib.pagesizes import A4
     from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
-    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.lib.styles import ParagraphStyle
     from reportlab.pdfbase import pdfmetrics
     from reportlab.pdfbase.ttfonts import TTFont
     from reportlab.lib import colors
@@ -526,28 +532,29 @@ def build_dof_pdf(complaint_no, format_type, title, dept, due_date, text_content
             pdfmetrics.registerFont(TTFont("ArialTR", "C:/Windows/Fonts/arial.ttf"))
             pdfmetrics.registerFont(TTFont("ArialTR-Bold", "C:/Windows/Fonts/arialbd.ttf"))
             font_reg, font_bold = "ArialTR", "ArialTR-Bold"
-        except: pass
+        except Exception:
+            pass
 
     buf = io.BytesIO()
     doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=30, rightMargin=30, topMargin=30, bottomMargin=30)
-    
+
     s_norm = ParagraphStyle("Norm", fontName=font_reg, fontSize=9.5, leading=13, textColor=colors.HexColor("#1e293b"))
     s_header_logo = ParagraphStyle("Logo", fontName=font_bold, fontSize=22, leading=26, textColor=colors.white, alignment=0)
     s_header_sub = ParagraphStyle("LogoSub", fontName=font_reg, fontSize=10, leading=14, textColor=colors.white, alignment=2)
     s_section = ParagraphStyle("Sec", fontName=font_bold, fontSize=10, leading=14, textColor=colors.HexColor("#0f172a"))
-    
+
     elements = []
 
     header_data = [[
-        Paragraph("KALİTE360", s_header_logo), 
+        Paragraph("KALİTE360", s_header_logo),
         Paragraph(f"<b>KALİTE GÜVENCE DEPARTMANI</b><br/>{format_type.upper()}", s_header_sub)
     ]]
     t_header = Table(header_data, colWidths=[200, 330])
     t_header.setStyle(TableStyle([
-        ('BACKGROUND', (0,0), (-1,-1), colors.HexColor("#1d4ed8")),
-        ('VALIGN', (0,0), (-1,-1), 'MIDDLE'),
-        ('PADDING', (0,0), (-1,-1), 12),
-        ('BOTTOMPADDING', (0,0), (-1,-1), 14),
+        ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor("#1d4ed8")),
+        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+        ('PADDING', (0, 0), (-1, -1), 12),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 14),
     ]))
     elements.append(t_header)
     elements.append(Spacer(1, 15))
@@ -558,11 +565,11 @@ def build_dof_pdf(complaint_no, format_type, title, dept, due_date, text_content
     ]
     t_meta = Table(meta_data, colWidths=[100, 165, 90, 175])
     t_meta.setStyle(TableStyle([
-        ('GRID', (0,0), (-1,-1), 0.5, colors.HexColor("#cbd5e1")),
-        ('BACKGROUND', (0,0), (0,-1), colors.HexColor("#f1f5f9")),
-        ('BACKGROUND', (2,0), (2,-1), colors.HexColor("#f1f5f9")),
-        ('VALIGN', (0,0), (-1,-1), 'MIDDLE'),
-        ('PADDING', (0,0), (-1,-1), 8),
+        ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor("#cbd5e1")),
+        ('BACKGROUND', (0, 0), (0, -1), colors.HexColor("#f1f5f9")),
+        ('BACKGROUND', (2, 0), (2, -1), colors.HexColor("#f1f5f9")),
+        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+        ('PADDING', (0, 0), (-1, -1), 8),
     ]))
     elements.append(t_meta)
     elements.append(Spacer(1, 15))
@@ -573,17 +580,17 @@ def build_dof_pdf(complaint_no, format_type, title, dept, due_date, text_content
             line = line.strip()
             if not line or "TASLAK UYARISI" in line or line.startswith("###") or line.startswith("---") or line.startswith("*ℹ️"):
                 continue
-                
+
             safe_line = line.replace("<", "&lt;").replace(">", "&gt;")
             safe_line = re.sub(r'\*\*(.*?)\*\*', r'<b>\1</b>', safe_line)
             safe_line = re.sub(r'\`(.*?)\`', r'<b>\1</b>', safe_line)
             safe_line = re.sub(r'\*(.*?)\*', r'<i>\1</i>', safe_line)
-            
+
             is_header = False
             if re.match(r'^(\d+\.|\*\s*\<b\>D\d+|\*\s*D\d+)', safe_line):
                 is_header = True
                 safe_line = safe_line.lstrip("* ")
-                
+
             if safe_line.startswith("- ") or safe_line.startswith("• "):
                 safe_line = f"• {safe_line[2:]}"
 
@@ -595,25 +602,26 @@ def build_dof_pdf(complaint_no, format_type, title, dept, due_date, text_content
         if content_data:
             t_content = Table(content_data, colWidths=[530])
             style = [
-                ('GRID', (0,0), (-1,-1), 0.5, colors.HexColor("#cbd5e1")),
-                ('VALIGN', (0,0), (-1,-1), 'MIDDLE'),
-                ('PADDING', (0,0), (-1,-1), 8),
+                ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor("#cbd5e1")),
+                ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+                ('PADDING', (0, 0), (-1, -1), 8),
             ]
             for i, row in enumerate(content_data):
                 if row[0].style.name == "Sec":
-                    style.append(('BACKGROUND', (0,i), (-1,i), colors.HexColor("#e2e8f0")))
+                    style.append(('BACKGROUND', (0, i), (-1, i), colors.HexColor("#e2e8f0")))
                 else:
-                    style.append(('BACKGROUND', (0,i), (-1,i), colors.white))
-                    
+                    style.append(('BACKGROUND', (0, i), (-1, i), colors.white))
+
             t_content.setStyle(TableStyle(style))
             elements.append(t_content)
 
         doc.build(elements)
         return buf.getvalue()
-    except Exception as e:
+    except Exception:
         return None
 
 
+@st.cache_data(ttl=300, show_spinner=False)
 def build_dof_excel(complaint_no, format_type, title, dept, due_date, text_content):
     data = [
         {"Aşama / Kategori": "ŞİKÂYET REFERANS NO", "Açıklama": complaint_no},
@@ -623,18 +631,14 @@ def build_dof_excel(complaint_no, format_type, title, dept, due_date, text_conte
         {"Aşama / Kategori": "ÖNERİLEN TERMİN", "Açıklama": due_date},
         {"Aşama / Kategori": "", "Açıklama": ""}
     ]
-    
-    current_section = "GENEL AÇIKLAMA"
+
     for line in text_content.split('\n'):
         clean_line = re.sub(r'\*\*|\`|\*', '', line).strip()
         clean_line = clean_line.replace("> ", "").replace("<", "")
-        
-        if "TASLAK UYARISI" in clean_line or not clean_line:
+
+        if "TASLAK UYARISI" in clean_line or not clean_line or clean_line.startswith("###"):
             continue
-            
-        if clean_line.startswith("###"):
-            continue
-            
+
         if clean_line.startswith("* D") or clean_line.startswith("* **D") or re.match(r'^\d+\.', clean_line):
             current_section = clean_line.replace("*", "").strip()
             data.append({"Aşama / Kategori": current_section.upper(), "Açıklama": ""})
@@ -642,7 +646,7 @@ def build_dof_excel(complaint_no, format_type, title, dept, due_date, text_conte
             data.append({"Aşama / Kategori": "", "Açıklama": clean_line.replace("-", "").strip()})
         else:
             data.append({"Aşama / Kategori": "", "Açıklama": clean_line})
-            
+
     df = pd.DataFrame(data)
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine='openpyxl') as writer:
@@ -658,8 +662,6 @@ def detect_and_handle_quality_query(prompt: str, active_complaint: dict, user: d
     q = (prompt or "").replace("İ", "i").replace("I", "ı").lower().strip()
     q_norm = q.replace("â", "a").replace("î", "i").replace("û", "u")
 
-    # Yalnızca açıkça DÖF / CAPA / 8D planı veya taslağı OLUŞTURULMASI istendiğinde devreye girer
-    # ("Açık ve gecikmiş DÖF kayıtlarını listele" gibi listeleme sorularına müdahale etmez)
     is_capa_req = any(k in q_norm for k in [
         "döf planı", "döf oluştur", "dof planı", "dof oluştur",
         "capa planı", "capa oluştur", "capa taslağı", "8d",
@@ -681,8 +683,6 @@ def detect_and_handle_quality_query(prompt: str, active_complaint: dict, user: d
             f"💡 *Bu taslağı düzenlemek, sorumlu/termin belirlemek ve **onaylayarak gerçek DÖF kaydına dönüştürmek** için üstteki **🧩 6M & DÖF / 8D** sekmesine geçebilirsiniz.*"
         )
 
-    # Yalnızca açıkça 6M / Ishikawa Kök Neden Analizi Raporu istendiğinde devreye girer
-    # ("En sık karşılaşılan hata nedenlerini analiz et" veya "Bu şikayetin kök nedeni nedir?" sorularını engellemez)
     is_6m_req = any(k in q_norm for k in [
         "6m", "ishikawa", "balık kılçığı",
         "kök neden analizi hazırla", "kök neden analizi oluştur", "kök neden analizi yap", "kök neden raporu"
@@ -739,54 +739,55 @@ def render_quality_engine_tab(user: dict):
 
         if st.button("🔍 Veritabanını Tara ve 6M Analizi Oluştur", type="primary", use_container_width=True, key="btn_run_6m"):
             f_ovr = "" if fail_sel.startswith("Otomatik") else fail_sel
-            st.session_state[f"qe_6m_result_{selected_cid}"] = generate_6m_root_cause_analysis(
-                base_complaint=current_item,
-                model_override=mod_input,
-                failure_override=f_ovr
+            with st.spinner("Veritabanındaki benzer vakalar taranıyor ve 6M raporu hazırlanıyor..."):
+                st.session_state[f"qe_6m_result_{selected_cid}"] = generate_6m_root_cause_analysis(
+                    base_complaint=current_item,
+                    model_override=mod_input,
+                    failure_override=f_ovr
+                )
+
+        report_md = st.session_state.get(f"qe_6m_result_{selected_cid}")
+        if report_md:
+            safe_md = report_md.replace("\\", "\\\\").replace("`", "\\`").replace("$", "\\$")
+            html_template = f"""
+            <!DOCTYPE html>
+            <html>
+            <head>
+                <meta charset="utf-8">
+                <title>6M Kök Neden Analizi - Kalite360</title>
+                <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+                <style>
+                    body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; padding: 40px; max-width: 900px; margin: 0 auto; color: #1e293b; line-height: 1.6; background-color: #f8fafc; }}
+                    .container {{ background: #ffffff; padding: 40px; border-radius: 12px; box-shadow: 0 4px 6px -1px rgb(0 0 0 / 0.1); border: 1px solid #e2e8f0; }}
+                    h3 {{ color: #0f172a; border-bottom: 2px solid #e2e8f0; padding-bottom: 10px; }}
+                    h4 {{ color: #334155; margin-top: 25px; }}
+                    table {{ width: 100%; border-collapse: collapse; margin-top: 15px; font-size: 14px; }}
+                    th, td {{ border: 1px solid #cbd5e1; padding: 10px; text-align: left; }}
+                    th {{ background-color: #f1f5f9; }}
+                    code {{ background-color: #f1f5f9; padding: 2px 6px; border-radius: 4px; font-family: monospace; color: #db2777; }}
+                    blockquote {{ border-left: 4px solid #3b82f6; background: #eff6ff; margin: 0; padding: 10px 20px; border-radius: 0 8px 8px 0; }}
+                </style>
+            </head>
+            <body>
+                <div class="container" id="content"></div>
+                <script>
+                    document.getElementById('content').innerHTML = marked.parse(`{safe_md}`);
+                </script>
+            </body>
+            </html>
+            """
+
+            st.success("✅ Veritabanı tarandı ve 6M Kök Neden Analizi hazırlandı!")
+            st.download_button(
+                label="📄 Raporu Tarayıcıda Aç (HTML Olarak İndir)",
+                data=html_template.encode('utf-8'),
+                file_name=f"6M_Analizi_{current_item['complaint_no']}.html",
+                mime="text/html",
+                type="primary",
+                use_container_width=True
             )
-
-        if f"qe_6m_result_{selected_cid}" not in st.session_state:
-            st.session_state[f"qe_6m_result_{selected_cid}"] = generate_6m_root_cause_analysis(base_complaint=current_item)
-
-        report_md = st.session_state[f"qe_6m_result_{selected_cid}"]
-        safe_md = report_md.replace("\\", "\\\\").replace("`", "\\`").replace("$", "\\$")
-        html_template = f"""
-        <!DOCTYPE html>
-        <html>
-        <head>
-            <meta charset="utf-8">
-            <title>6M Kök Neden Analizi - Kalite360</title>
-            <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
-            <style>
-                body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; padding: 40px; max-width: 900px; margin: 0 auto; color: #1e293b; line-height: 1.6; background-color: #f8fafc; }}
-                .container {{ background: #ffffff; padding: 40px; border-radius: 12px; box-shadow: 0 4px 6px -1px rgb(0 0 0 / 0.1); border: 1px solid #e2e8f0; }}
-                h3 {{ color: #0f172a; border-bottom: 2px solid #e2e8f0; padding-bottom: 10px; }}
-                h4 {{ color: #334155; margin-top: 25px; }}
-                table {{ width: 100%; border-collapse: collapse; margin-top: 15px; font-size: 14px; }}
-                th, td {{ border: 1px solid #cbd5e1; padding: 10px; text-align: left; }}
-                th {{ background-color: #f1f5f9; }}
-                code {{ background-color: #f1f5f9; padding: 2px 6px; border-radius: 4px; font-family: monospace; color: #db2777; }}
-                blockquote {{ border-left: 4px solid #3b82f6; background: #eff6ff; margin: 0; padding: 10px 20px; border-radius: 0 8px 8px 0; }}
-            </style>
-        </head>
-        <body>
-            <div class="container" id="content"></div>
-            <script>
-                document.getElementById('content').innerHTML = marked.parse(`{safe_md}`);
-            </script>
-        </body>
-        </html>
-        """
-        
-        st.success("✅ Veritabanı tarandı ve 6M Kök Neden Analizi hazırlandı!")
-        st.download_button(
-            label="📄 Raporu Tarayıcıda Aç (HTML Olarak İndir)",
-            data=html_template.encode('utf-8'),
-            file_name=f"6M_Analizi_{current_item['complaint_no']}.html",
-            mime="text/html",
-            type="primary",
-            use_container_width=True
-        )
+        else:
+            st.info("Yukarıdaki **Veritabanını Tara ve 6M Analizi Oluştur** butonuna basarak bu kayıt için 6M raporunu hazırlayabilirsiniz.")
 
     else:
         col_f1, col_f2 = st.columns([1.4, 1])
@@ -854,7 +855,7 @@ def render_quality_engine_tab(user: dict):
 
         st.markdown("---")
         st.markdown("📥 **Oluşturulan Taslağı Bilgisayara İndir:**")
-        
+
         pdf_data = build_dof_pdf(current_item['complaint_no'], fmt_sel, act_title, act_dept, act_due.strftime("%d.%m.%Y"), edited_capa)
         excel_data = build_dof_excel(current_item['complaint_no'], fmt_sel, act_title, act_dept, act_due.strftime("%d.%m.%Y"), edited_capa)
 
