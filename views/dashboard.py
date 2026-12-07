@@ -1531,7 +1531,7 @@ def _render_sikayet_tab(df: pd.DataFrame, products: list, min_date: date, max_da
             else:
                 st.info("Öncelik verisi bulunamadı.")
 
-    # SATIR 3: Ürün Bazlı Öncelik Skoru & Kategori Dönüşüm Tablosu
+    # SATIR 3: Ürün Bazlı Öncelik Skoru (Normalde İlk 5 + Tam Ekran Penceresi) & Kategori Dönüşüm Tablosu
     r3_c1, r3_c2 = st.columns([1.0, 1.15], gap="medium")
     with r3_c1:
         with st.container(key="dash_chart_s5"):
