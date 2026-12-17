@@ -3,12 +3,17 @@ import re
 import io
 import os
 import sys
-import subprocess
 from datetime import datetime, date, timedelta
 import pandas as pd
 import streamlit as st
 from db import db, complaints, get_complaint, actions, add_action, log
-from utils import _classify_validity_cached
+from utils import (
+    _classify_validity_cached,
+    register_turkish_pdf_fonts,
+    split_pdf_text_chunks,
+    sanitize_pdf_filename,
+    get_pdf_logger,
+)
 
 _QE_TABLES_READY = False
 
@@ -232,7 +237,7 @@ def generate_6m_root_cause_analysis(query_text: str = "", base_complaint: dict =
             for a in scan["past_actions"][:4]
         ])
     else:
-        dof_lines = "- Bu model/arıza grubu için `actions` tablosunda kayıtlı geçmiş bir DÖF/CAPA sonucu bulunmamaktadır."
+        dof_lines = "- Bu model/arıza grubu için `actions` tablosunda kayıtlı geçmiş bir DÖF sonucu bulunmamaktadır."
 
     ev_table = "| Şikâyet No | Ürün | Tarih | Doğrulama Durumu | Servis / Çözüm Özeti |\n|---|---|---|---|---|\n"
     for r in scan["evidence_records"][:5]:
@@ -340,7 +345,7 @@ def _build_6m_matrix(fail_lbl: str, model_lbl: str, ref_str: str, scan: dict) ->
 # --- 4. DÖF / CAPA VE 8D SÜRECİ TASLAK ÜRETİCİSİ ---
 def generate_capa_or_8d_draft(
     complaint_row: dict,
-    format_type: str = "Standart DÖF / CAPA Planı",
+    format_type: str = "Standart DÖF Planı",
     custom_note: str = ""
 ) -> dict:
     init_quality_engine_tables()
@@ -417,7 +422,7 @@ def generate_capa_or_8d_draft(
 ---
 *ℹ️ Standart Referans Notu: Bu taslak ISO 10002 ve ISO 13485 CAPA ilkelerinden yararlanılarak hazırlanmıştır.*"""
     else:
-        markdown_text = f"""### 🛠️ DÖF (Düzeltici ve Önleyici Faaliyet / CAPA) Planı Taslağı (`{c_no}`)
+        markdown_text = f"""### 🛠️ DÖF (Düzeltici ve Önleyici Faaliyet) Planı Taslağı (`{c_no}`)
 > ⚠️ **TASLAK UYARISI:** Bu çıktı yalnızca **taslak** niteliğindedir. Kullanıcı onayı olmadan `actions` tablosuna kayıt eklenmez, sorumlu atanmaz ve şikâyet kapatılmaz.
 
 1. **Şikâyet Numarası ve Problem Tanımı:**
@@ -515,89 +520,80 @@ def approve_and_commit_capa(cid: int, title: str, assignee: str, due_date_str: s
 @st.cache_data(ttl=300, show_spinner=False)
 def build_dof_pdf(complaint_no, format_type, title, dept, due_date, text_content):
     try:
-        import reportlab
-    except ImportError:
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "reportlab"])
+        from reportlab.lib.pagesizes import A4
+        from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+        from reportlab.lib.styles import ParagraphStyle
+        from reportlab.lib import colors
 
-    from reportlab.lib.pagesizes import A4
-    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
-    from reportlab.lib.styles import ParagraphStyle
-    from reportlab.pdfbase import pdfmetrics
-    from reportlab.pdfbase.ttfonts import TTFont
-    from reportlab.lib import colors
+        font_reg, font_bold, _ = register_turkish_pdf_fonts()
 
-    font_reg, font_bold = "Helvetica", "Helvetica-Bold"
-    if os.path.exists("C:/Windows/Fonts/arial.ttf") and os.path.exists("C:/Windows/Fonts/arialbd.ttf"):
-        try:
-            pdfmetrics.registerFont(TTFont("ArialTR", "C:/Windows/Fonts/arial.ttf"))
-            pdfmetrics.registerFont(TTFont("ArialTR-Bold", "C:/Windows/Fonts/arialbd.ttf"))
-            font_reg, font_bold = "ArialTR", "ArialTR-Bold"
-        except Exception:
-            pass
+        def _esc_xml(val) -> str:
+            s = str(val if val is not None and str(val).strip() != "" else "-")
+            return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
-    buf = io.BytesIO()
-    doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=30, rightMargin=30, topMargin=30, bottomMargin=30)
+        buf = io.BytesIO()
+        doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=30, rightMargin=30, topMargin=30, bottomMargin=30)
 
-    s_norm = ParagraphStyle("Norm", fontName=font_reg, fontSize=9.5, leading=13, textColor=colors.HexColor("#1e293b"))
-    s_header_logo = ParagraphStyle("Logo", fontName=font_bold, fontSize=22, leading=26, textColor=colors.white, alignment=0)
-    s_header_sub = ParagraphStyle("LogoSub", fontName=font_reg, fontSize=10, leading=14, textColor=colors.white, alignment=2)
-    s_section = ParagraphStyle("Sec", fontName=font_bold, fontSize=10, leading=14, textColor=colors.HexColor("#0f172a"))
+        s_norm = ParagraphStyle("Norm", fontName=font_reg, fontSize=9.5, leading=13, textColor=colors.HexColor("#1e293b"), wordWrap="CJK")
+        s_header_logo = ParagraphStyle("Logo", fontName=font_bold, fontSize=22, leading=26, textColor=colors.white, alignment=0)
+        s_header_sub = ParagraphStyle("LogoSub", fontName=font_reg, fontSize=10, leading=14, textColor=colors.white, alignment=2)
+        s_section = ParagraphStyle("Sec", fontName=font_bold, fontSize=10, leading=14, textColor=colors.HexColor("#0f172a"), wordWrap="CJK")
 
-    elements = []
+        elements = []
 
-    header_data = [[
-        Paragraph("KALİTE360", s_header_logo),
-        Paragraph(f"<b>KALİTE GÜVENCE DEPARTMANI</b><br/>{format_type.upper()}", s_header_sub)
-    ]]
-    t_header = Table(header_data, colWidths=[200, 330])
-    t_header.setStyle(TableStyle([
-        ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor("#1d4ed8")),
-        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
-        ('PADDING', (0, 0), (-1, -1), 12),
-        ('BOTTOMPADDING', (0, 0), (-1, -1), 14),
-    ]))
-    elements.append(t_header)
-    elements.append(Spacer(1, 15))
+        header_data = [[
+            Paragraph("KALİTE360", s_header_logo),
+            Paragraph(f"<b>KALİTE GÜVENCE DEPARTMANI</b><br/>{_esc_xml(str(format_type or '').upper())}", s_header_sub)
+        ]]
+        t_header = Table(header_data, colWidths=[200, 330])
+        t_header.setStyle(TableStyle([
+            ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor("#1d4ed8")),
+            ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+            ('PADDING', (0, 0), (-1, -1), 12),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 14),
+        ]))
+        elements.append(t_header)
+        elements.append(Spacer(1, 15))
 
-    meta_data = [
-        [Paragraph("<b>Şikâyet Referans No:</b>", s_norm), Paragraph(complaint_no, s_norm), Paragraph("<b>Önerilen Termin:</b>", s_norm), Paragraph(due_date, s_norm)],
-        [Paragraph("<b>Sorumlu Departman:</b>", s_norm), Paragraph(dept, s_norm), Paragraph("<b>Aksiyon Başlığı:</b>", s_norm), Paragraph(title, s_norm)]
-    ]
-    t_meta = Table(meta_data, colWidths=[100, 165, 90, 175])
-    t_meta.setStyle(TableStyle([
-        ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor("#cbd5e1")),
-        ('BACKGROUND', (0, 0), (0, -1), colors.HexColor("#f1f5f9")),
-        ('BACKGROUND', (2, 0), (2, -1), colors.HexColor("#f1f5f9")),
-        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
-        ('PADDING', (0, 0), (-1, -1), 8),
-    ]))
-    elements.append(t_meta)
-    elements.append(Spacer(1, 15))
+        meta_data = [
+            [Paragraph("<b>Şikâyet Referans No:</b>", s_norm), Paragraph(_esc_xml(complaint_no), s_norm), Paragraph("<b>Önerilen Termin:</b>", s_norm), Paragraph(_esc_xml(due_date), s_norm)],
+            [Paragraph("<b>Sorumlu Departman:</b>", s_norm), Paragraph(_esc_xml(dept), s_norm), Paragraph("<b>Aksiyon Başlığı:</b>", s_norm), Paragraph(_esc_xml(title), s_norm)]
+        ]
+        t_meta = Table(meta_data, colWidths=[100, 165, 90, 175])
+        t_meta.setStyle(TableStyle([
+            ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor("#cbd5e1")),
+            ('BACKGROUND', (0, 0), (0, -1), colors.HexColor("#f1f5f9")),
+            ('BACKGROUND', (2, 0), (2, -1), colors.HexColor("#f1f5f9")),
+            ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+            ('PADDING', (0, 0), (-1, -1), 8),
+        ]))
+        elements.append(t_meta)
+        elements.append(Spacer(1, 15))
 
-    content_data = []
-    try:
-        for line in text_content.split('\n'):
-            line = line.strip()
-            if not line or "TASLAK UYARISI" in line or line.startswith("###") or line.startswith("---") or line.startswith("*ℹ️"):
+        content_data = []
+        for raw_line in str(text_content or "").split('\n'):
+            raw_line = raw_line.strip()
+            if not raw_line or "TASLAK UYARISI" in raw_line or raw_line.startswith("###") or raw_line.startswith("---") or raw_line.startswith("*ℹ️"):
                 continue
 
-            safe_line = line.replace("<", "&lt;").replace(">", "&gt;")
-            safe_line = re.sub(r'\*\*(.*?)\*\*', r'<b>\1</b>', safe_line)
-            safe_line = re.sub(r'\`(.*?)\`', r'<b>\1</b>', safe_line)
-            safe_line = re.sub(r'\*(.*?)\*', r'<i>\1</i>', safe_line)
+            for line in split_pdf_text_chunks(raw_line, max_chars=1200):
+                safe_line = _esc_xml(line)
+                safe_line = re.sub(r'\*\*(.*?)\*\*', r'<b>\1</b>', safe_line)
+                safe_line = re.sub(r'\`(.*?)\`', r'<b>\1</b>', safe_line)
+                safe_line = re.sub(r'\*(.*?)\*', r'<i>\1</i>', safe_line)
 
-            is_header = False
-            if re.match(r'^(\d+\.|\*\s*\<b\>D\d+|\*\s*D\d+)', safe_line):
-                is_header = True
-                safe_line = safe_line.lstrip("* ")
+                is_header = False
+                if re.match(r'^(\d+\.|\*\s*\<b\>D\d+|\*\s*D\d+)', safe_line):
+                    is_header = True
+                    safe_line = safe_line.lstrip("* ")
 
-            if safe_line.startswith("- ") or safe_line.startswith("• "):
-                safe_line = f"• {safe_line[2:]}"
+                if safe_line.startswith("- ") or safe_line.startswith("• "):
+                    safe_line = f"• {safe_line[2:]}"
 
-            if is_header:
-                content_data.append([Paragraph(safe_line, s_section)])
-            else:
-                content_data.append([Paragraph(safe_line, s_norm)])
+                if is_header:
+                    content_data.append([Paragraph(safe_line, s_section)])
+                else:
+                    content_data.append([Paragraph(safe_line, s_norm)])
 
         if content_data:
             t_content = Table(content_data, colWidths=[530])
@@ -616,8 +612,11 @@ def build_dof_pdf(complaint_no, format_type, title, dept, due_date, text_content
             elements.append(t_content)
 
         doc.build(elements)
-        return buf.getvalue()
+        pdf_bytes = buf.getvalue()
+        buf.close()
+        return pdf_bytes
     except Exception:
+        get_pdf_logger().exception("DÖF/8D PDF raporu oluşturulurken hata oluştu (complaint_no=%s)", complaint_no)
         return None
 
 
@@ -672,12 +671,19 @@ def detect_and_handle_quality_query(prompt: str, active_complaint: dict, user: d
     if is_capa_req and not is_list_req:
         if not active_complaint:
             return "⚠️ DÖF / 8D taslağı oluşturabilmek için veritabanında en az bir şikâyet kaydı bulunmalıdır."
-        fmt = "8D Problem Çözme Raporu (D1–D8)" if "8d" in q_norm else "Standart DÖF / CAPA Planı"
+        fmt = "8D Problem Çözme Raporu (D1–D8)" if "8d" in q_norm else "Standart DÖF Planı"
         draft = generate_capa_or_8d_draft(active_complaint, format_type=fmt)
         cid = int(active_complaint["id"])
         st.session_state["qe_selected_cid"] = cid
         st.session_state[f"qe_capa_text_{cid}"] = draft["draft_markdown"]
         st.session_state[f"qe_capa_meta_{cid}"] = draft
+        capa_store = st.session_state.setdefault("k360_capa_store", {})
+        prev_cver = int((capa_store.get(cid) or {}).get("ver", 0))
+        capa_store[cid] = {
+            "text": draft["draft_markdown"],
+            "meta": draft,
+            "ver": prev_cver + 1,
+        }
         return (
             f"{draft['draft_markdown']}\n\n"
             f"💡 *Bu taslağı düzenlemek, sorumlu/termin belirlemek ve **onaylayarak gerçek DÖF kaydına dönüştürmek** için üstteki **🧩 6M & DÖF / 8D** sekmesine geçebilirsiniz.*"
@@ -725,7 +731,7 @@ def render_quality_engine_tab(user: dict):
 
     mode = st.radio(
         "🛠️ Kalite Mühendisliği Aracı:",
-        ["🧩 6M / Ishikawa Kök Neden Analizi", "📋 DÖF / CAPA & 8D Taslak Oluşturucu"],
+        ["🧩 6M / Ishikawa Kök Neden Analizi", "📋 DÖF & 8D Taslak Oluşturucu"],
         horizontal=True,
         key="qe_tool_mode"
     )
@@ -754,18 +760,29 @@ def render_quality_engine_tab(user: dict):
             <html>
             <head>
                 <meta charset="utf-8">
+                <meta name="viewport" content="width=device-width, initial-scale=1">
                 <title>6M Kök Neden Analizi - Kalite360</title>
                 <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
                 <style>
-                    body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; padding: 40px; max-width: 900px; margin: 0 auto; color: #1e293b; line-height: 1.6; background-color: #f8fafc; }}
-                    .container {{ background: #ffffff; padding: 40px; border-radius: 12px; box-shadow: 0 4px 6px -1px rgb(0 0 0 / 0.1); border: 1px solid #e2e8f0; }}
+                    body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; padding: 28px; max-width: 900px; margin: 0 auto; color: #1e293b; line-height: 1.6; background-color: #f8fafc; }}
+                    .container {{ background: #ffffff; padding: 32px; border-radius: 12px; box-shadow: 0 4px 6px -1px rgb(0 0 0 / 0.1); border: 1px solid #e2e8f0; }}
                     h3 {{ color: #0f172a; border-bottom: 2px solid #e2e8f0; padding-bottom: 10px; }}
                     h4 {{ color: #334155; margin-top: 25px; }}
                     table {{ width: 100%; border-collapse: collapse; margin-top: 15px; font-size: 14px; }}
                     th, td {{ border: 1px solid #cbd5e1; padding: 10px; text-align: left; }}
                     th {{ background-color: #f1f5f9; }}
                     code {{ background-color: #f1f5f9; padding: 2px 6px; border-radius: 4px; font-family: monospace; color: #db2777; }}
-                    blockquote {{ border-left: 4px solid #3b82f6; background: #eff6ff; margin: 0; padding: 10px 20px; border-radius: 0 8px 8px 0; }}
+                    blockquote {{ border-left: 4px solid #2695E8; background: #eff6ff; margin: 0; padding: 10px 20px; border-radius: 0 8px 8px 0; }}
+                    @media (prefers-color-scheme: dark) {{
+                        body {{ background-color: #121820; color: #F1F5F9; }}
+                        .container {{ background: #222E3B; border-color: #344354; }}
+                        h3 {{ color: #F1F5F9; border-bottom-color: #344354; }}
+                        h4 {{ color: #A8B5C5; }}
+                        th, td {{ border-color: #344354; }}
+                        th {{ background-color: #1B2531; }}
+                        code {{ background-color: #1B2531; color: #7DD3FC; }}
+                        blockquote {{ background: #1B2531; border-left-color: #2695E8; color: #F1F5F9; }}
+                    }}
                 </style>
             </head>
             <body>
@@ -778,6 +795,8 @@ def render_quality_engine_tab(user: dict):
             """
 
             st.success("✅ Veritabanı tarandı ve 6M Kök Neden Analizi hazırlandı!")
+            with st.container(height=280, border=True, key="k360_6m_inline_card"):
+                st.markdown(report_md)
             st.download_button(
                 label="📄 Raporu Tarayıcıda Aç (HTML Olarak İndir)",
                 data=html_template.encode('utf-8'),
@@ -793,34 +812,50 @@ def render_quality_engine_tab(user: dict):
         col_f1, col_f2 = st.columns([1.4, 1])
         fmt_sel = col_f1.selectbox(
             "📑 Çıktı Formatı:",
-            ["Standart DÖF / CAPA Planı", "8D Problem Çözme Raporu (D1–D8)"],
+            ["Standart DÖF Planı", "8D Problem Çözme Raporu (D1–D8)"],
             key="qe_capa_fmt"
         )
         custom_note = col_f2.text_input("Ek Not / Odak:", placeholder="Örn: Tedarikçi lot kontrolü...", key="qe_capa_note")
 
-        capa_text_key = f"qe_capa_text_{selected_cid}"
-        capa_meta_key = f"qe_capa_meta_{selected_cid}"
+        cid_int = int(selected_cid)
+        capa_store = st.session_state.setdefault("k360_capa_store", {})
+        capa_meta_key = f"qe_capa_meta_{cid_int}"
 
         if st.button("⚙️ DÖF / 8D Taslağı Hazırla", type="primary", use_container_width=True, key="btn_build_capa"):
             res = generate_capa_or_8d_draft(current_item, format_type=fmt_sel, custom_note=custom_note)
-            st.session_state[capa_text_key] = res["draft_markdown"]
+            next_v = int((capa_store.get(cid_int) or {}).get("ver", 0)) + 1
+            capa_store[cid_int] = {"text": res["draft_markdown"], "meta": res, "ver": next_v}
+            st.session_state[f"qe_capa_text_{cid_int}"] = res["draft_markdown"]
             st.session_state[capa_meta_key] = res
-            st.rerun()
 
-        if capa_text_key not in st.session_state:
+        if cid_int not in capa_store or not str(capa_store[cid_int].get("text") or "").strip():
             init_res = generate_capa_or_8d_draft(current_item, format_type=fmt_sel, custom_note=custom_note)
-            st.session_state[capa_text_key] = init_res["draft_markdown"]
+            capa_store[cid_int] = {"text": init_res["draft_markdown"], "meta": init_res, "ver": 1}
+            st.session_state[f"qe_capa_text_{cid_int}"] = init_res["draft_markdown"]
             st.session_state[capa_meta_key] = init_res
 
-        meta = st.session_state.get(capa_meta_key) or generate_capa_or_8d_draft(current_item, format_type=fmt_sel)
+        c_entry = capa_store[cid_int]
+        meta = c_entry.get("meta") or st.session_state.get(capa_meta_key) or generate_capa_or_8d_draft(current_item, format_type=fmt_sel)
+        capa_ta_key = f"k360_capa_ta_{cid_int}_{c_entry.get('ver', 1)}"
+
+        def _sync_capa_ta(c_id: int, w_key: str):
+            st_map = st.session_state.setdefault("k360_capa_store", {})
+            if c_id in st_map and w_key in st.session_state:
+                st_map[c_id]["text"] = str(st.session_state[w_key] or "")
+                st.session_state[f"qe_capa_text_{c_id}"] = st_map[c_id]["text"]
 
         edited_capa = st.text_area(
             "✏️ DÖF / 8D Taslak Metni (Düzenlenebilir):",
-            height=210,
-            key=capa_text_key
+            value=c_entry["text"],
+            height=225,
+            key=capa_ta_key,
+            on_change=_sync_capa_ta,
+            args=(cid_int, capa_ta_key),
         )
+        if edited_capa != c_entry["text"]:
+            c_entry["text"] = edited_capa
 
-        st.markdown("<div style='font-size:12px; font-weight:700; color:#1e293b; margin-top:4px;'>✅ Kullanıcı Onayı ve Kayıt Parametreleri:</div>", unsafe_allow_html=True)
+        st.markdown("<div class='k360-qe-sec-lbl' style='font-size:12px; font-weight:700; margin-top:4px;'>✅ Kullanıcı Onayı ve Kayıt Parametreleri:</div>", unsafe_allow_html=True)
         p_c1, p_c2 = st.columns(2)
         act_title = p_c1.text_input("Aksiyon / DÖF Başlığı:", value=meta["draft_title"], key=f"qe_title_{selected_cid}")
         act_dept = p_c2.text_input("Sorumlu Departman / Kişi:", value=meta["dept_role"], key=f"qe_dept_{selected_cid}")
@@ -862,23 +897,27 @@ def render_quality_engine_tab(user: dict):
         dl_c1, dl_c2 = st.columns(2)
         with dl_c1:
             if pdf_data:
+                dof_pdf_name = sanitize_pdf_filename(current_item['complaint_no'], prefix="DOF")
                 st.download_button(
                     label="📄 PDF Raporu Olarak İndir",
                     data=pdf_data,
-                    file_name=f"DOF_{current_item['complaint_no']}.pdf",
+                    file_name=dof_pdf_name,
                     mime="application/pdf",
-                    use_container_width=True
+                    use_container_width=True,
+                    key=f"btn_dl_dof_pdf_{selected_cid}",
                 )
             else:
-                st.info("PDF motoru arka planda yükleniyor...")
+                st.error("PDF raporu şu anda oluşturulamadı. Lütfen taslak içeriğini kontrol edip tekrar deneyin.")
         with dl_c2:
             if excel_data:
+                dof_xlsx_name = sanitize_pdf_filename(current_item['complaint_no'], prefix="DOF").replace(".pdf", ".xlsx")
                 st.download_button(
                     label="📊 Excel Dosyası Olarak İndir",
                     data=excel_data,
-                    file_name=f"DOF_{current_item['complaint_no']}.xlsx",
+                    file_name=dof_xlsx_name,
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    use_container_width=True
+                    use_container_width=True,
+                    key=f"btn_dl_dof_xlsx_{selected_cid}",
                 )
 
         existing_acts = actions(int(selected_cid))

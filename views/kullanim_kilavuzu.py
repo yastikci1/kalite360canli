@@ -211,6 +211,12 @@ def render():
         .kk-callout.warn {
             background: #fffbeb; border-color: #fde68a; border-left-color: #d97706; color: #78350f;
         }
+        .kk-inner-box {
+            background: #f8fbff; border: 1px solid #dfeaf8; border-radius: 13px; padding: 14px 16px;
+        }
+        .kk-prose-p {
+            font-size: 0.84rem; color: #334155; line-height: 1.58; margin: 0 0 10px 0;
+        }
 
         /* Formül ve Örnek Kutuları */
         .kk-nlp-split {
@@ -375,11 +381,12 @@ def render():
         unsafe_allow_html=True,
     )
 
-    tab_start, tab_pages, tab_algo, tab_roles = st.tabs([
+    tab_start, tab_pages, tab_algo, tab_roles, tab_about = st.tabs([
         ":material/rocket_launch: Hızlı Başlangıç",
         ":material/menu_book: Sayfa Rehberleri",
         ":material/psychology: Sistem Nasıl Hesaplar?",
         ":material/verified_user: Roller & Sık Sorulanlar",
+        ":material/groups: Biz Kimiz?",
     ])
 
     # İkonlar
@@ -400,9 +407,7 @@ def render():
         st.markdown(
             '<div class="kk-hero">'
             '<div class="kk-hero-title">Kalite360’a Hoş Geldiniz</div>'
-            '<p class="kk-hero-text">Kalite360; müşteri şikâyetlerini ve FDA MAUDE gibi saha bildirimlerini tek yerde toplayan, '
-            'hangi şikâyetin daha acil olduğunu otomatik puanlayan, arızaları gruplarına ayıran, geçmişteki benzer kayıtları bulan ve '
-            'DÖF / PDF raporlama işlerini hızlandıran kalite takip platformudur.</p>'
+            '<p class="kk-hero-text">Kalite360; tıbbi cihaz üreticileri için farklı kanallardan gelen şikâyetleri tek bir arayüzde toplayan, inceleme, kategorilendirme ve analiz süreçlerini otomatikleştirerek kalite mühendisliği faaliyetlerini tek merkezden yönetmenizi sağlayan platformdur.</p>'
             '</div>',
             unsafe_allow_html=True,
         )
@@ -630,7 +635,7 @@ def render():
                     '<div><div class="kk-card-title">Kalite360 AI Asistanı — Sağ Alt Sohbet Penceresi</div>'
                     '<div class="kk-card-sub">Hangi sayfada olursanız olun sağ alttaki mavi butondan açabileceğiniz 3 sekmeli yardımcı</div></div></div>'
                     '<div class="kk-card-grid-3" style="margin-bottom:0;">'
-                    '<div style="background:#f8fbff;border:1px solid #dfeaf8;border-radius:13px;padding:14px 16px;">'
+                    '<div class="kk-inner-box">'
                     '<div class="kk-sub-title">1. Sohbet &amp; Analiz</div>'
                     '<ul class="kk-list">'
                     '<li>Veritabanındaki canlı şikâyetler, ürünler, müşteriler ve DÖF kayıtları hakkında günlük dille soru sorabilirsiniz.</li>'
@@ -638,7 +643,7 @@ def render():
                     '<li>Sağ üstten <b>Tam Ekran / Küçült</b> yapabilir, ayarlardan Gemini, Groq veya yerel Ollama modelini seçebilirsiniz.</li>'
                     '</ul>'
                     '</div>'
-                    '<div style="background:#f8fbff;border:1px solid #dfeaf8;border-radius:13px;padding:14px 16px;">'
+                    '<div class="kk-inner-box">'
                     '<div class="kk-sub-title">2. Müşteri Geri Dönüşü Oluştur</div>'
                     '<ul class="kk-list">'
                     '<li>Açık olan şikâyeti otomatik seçer; E-posta veya SMS için <i>Kurumsal, Empatik, Teknik, Kısa</i> tonlarda mesaj taslağı yazar.</li>'
@@ -646,7 +651,7 @@ def render():
                     '<li>Metni düzenleyip tek tıkla kopyalayabilir veya kayda taslak olarak ekleyebilirsiniz.</li>'
                     '</ul>'
                     '</div>'
-                    '<div style="background:#f8fbff;border:1px solid #dfeaf8;border-radius:13px;padding:14px 16px;">'
+                    '<div class="kk-inner-box">'
                     '<div class="kk-sub-title">3. 6M &amp; DÖF / 8D</div>'
                     '<ul class="kk-list">'
                     '<li><b>6M Analizi:</b> Benzer kayıtları tarayarak doğrulanmış bulguları ve araştırılması gereken 6M ihtimallerini çıkarır, <b>HTML</b> raporu indirmenizi sağlar.</li>'
@@ -918,7 +923,7 @@ def render():
                     # SAĞ SÜTUN: DETAY SAYFASINDAKİ BUTON NASIL ÇALIŞIR?
                     '<div>'
                     '<div class="kk-sub-title">2. "Doğruluk Analizini Başlat" Butonu Ne Yapar?</div>'
-                    '<p style="font-size:0.84rem;color:#334155;line-height:1.58;margin:0 0 10px 0;">'
+                    '<p class="kk-prose-p">'
                     '<b>Şikâyet Detayı → Doğruluk Analizi</b> sekmesinde müşteri şikâyeti ile üretici raporu yan yana gösterilir. '
                     'Sağdaki mavi <b>Doğruluk Analizini Başlat</b> butonuna bastığınızda sistem iki kademeli çalışır:'
                     '</p>'
@@ -1073,3 +1078,76 @@ def render():
             st.markdown(
                 "**Kalite** veya **Yönetici** hesabıyla giriş yaptıysanız; tek bir kaydı **Şikâyet Detayı** sağ üstündeki **Bu Kaydı Sil** butonundan, birden fazla kaydı ise **Şikâyet Listesi**'ndeki **Kayıt Silme Modu** veya sayfa altındaki hızlı arama kutusundan seçip onaylayarak kalıcı olarak silebilirsiniz."
             )
+        # =========================================================================
+    # SEKME 5: BİZ KİMİZ?
+    # =========================================================================
+    with tab_about:
+        ic_team = '<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>'
+        ic_uni = '<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 10v6M2 10l10-5 10 5-10 5z"/><path d="M6 12v5c3 3 9 3 12 0v-5"/></svg>'
+
+        st.markdown(
+            '<div class="kk-hero">'
+            '<div class="kk-hero-title">Biz Kimiz?</div>'
+            '<p class="kk-hero-text">Kalite360; <b>Ondokuz Mayıs Üniversitesi Endüstri Mühendisliği Bölümü</b> öğrencileri tarafından, '
+            '<b>Endüstri Mühendisliği Tasarımı</b> dersi kapsamında <b>Prof. Dr. Sermin Elevli</b> danışmanlığında tasarlanmış ve geliştirilmiştir. '
+            'Projemiz; tıbbi cihaz üretimi alanında farklı kanallardan gelen müşteri şikâyetlerinin tek bir platformda toplanmasını, '
+            'analitik yöntemlerle sınıflandırılıp önceliklendirilmesini ve kalite mühendisliği süreçlerinin veriye dayalı yönetilmesini amaçlamaktadır.</p>'
+            '</div>',
+            unsafe_allow_html=True,
+        )
+
+        st.markdown(
+            '<div class="kk-card-full">'
+            '<div class="kk-card-hdr">'
+            f'<span class="kk-card-ic">{ic_team}</span>'
+            '<div><div class="kk-card-title">Proje Ekibi</div>'
+            '<div class="kk-card-sub">Ondokuz Mayıs Üniversitesi · Mühendislik Fakültesi · Endüstri Mühendisliği Bölümü</div></div>'
+            '</div>'
+            '<div class="kk-step-grid" style="margin-bottom:0;">'
+            '<div class="kk-step-card">'
+            '<div class="kk-step-num">ME</div>'
+            '<div class="kk-step-t">Melih Erçin</div>'
+            '<p class="kk-step-d">Endüstri Mühendisliği Öğrencisi</p>'
+            '</div>'
+            '<div class="kk-step-card">'
+            '<div class="kk-step-num">CA</div>'
+            '<div class="kk-step-t">Caner Aydın</div>'
+            '<p class="kk-step-d">Endüstri Mühendisliği Öğrencisi</p>'
+            '</div>'
+            '<div class="kk-step-card">'
+            '<div class="kk-step-num">FB</div>'
+            '<div class="kk-step-t">Fatmanur Ballı</div>'
+            '<p class="kk-step-d">Endüstri Mühendisliği Öğrencisi</p>'
+            '</div>'
+            '<div class="kk-step-card">'
+            '<div class="kk-step-num">NY</div>'
+            '<div class="kk-step-t">Nisanur Yıldırım</div>'
+            '<p class="kk-step-d">Endüstri Mühendisliği Öğrencisi</p>'
+            '</div>'
+            '</div>'
+            '</div>',
+            unsafe_allow_html=True,
+        )
+
+        st.markdown(
+            '<div class="kk-card-full">'
+            '<div class="kk-card-hdr">'
+            f'<span class="kk-card-ic">{ic_uni}</span>'
+            '<div><div class="kk-card-title">Akademik Danışmanlık ve Ders Bilgileri</div>'
+            '<div class="kk-card-sub">Tasarım sürecinin akademik çerçevesi</div></div>'
+            '</div>'
+            '<div class="kk-card-grid" style="margin-bottom:0;">'
+            '<div class="kk-inner-box">'
+            '<div class="kk-sub-title">Proje Danışmanı</div>'
+            '<p class="kk-prose-p" style="margin-bottom:0;"><b>Prof. Dr. Sermin Elevli</b><br>'
+            'Ondokuz Mayıs Üniversitesi · Endüstri Mühendisliği Bölümü</p>'
+            '</div>'
+            '<div class="kk-inner-box">'
+            '<div class="kk-sub-title">Ders ve Kapsam</div>'
+            '<p class="kk-prose-p" style="margin-bottom:0;"><b>Endüstri Mühendisliği Tasarımı</b><br>'
+            'Tıbbi cihaz sektörüne yönelik bütünleşik şikâyet yönetimi, arıza analizi ve karar destek yazılımı geliştirme çalışması.</p>'
+            '</div>'
+            '</div>'
+            '</div>',
+            unsafe_allow_html=True,
+        )

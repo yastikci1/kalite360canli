@@ -10,6 +10,7 @@ def _sync_hot_modules():
     """Çalışan Streamlit sunucusunda güncellenen alt modülleri yeniden başlatmaya gerek kalmadan tazeler."""
     base_dir = _Path(__file__).resolve().parent
     ordered_modules = [
+        ("theme", base_dir / "theme.py"),
         ("nlp_engine", base_dir / "nlp_engine.py"),
         ("db", base_dir / "db.py"),
         ("model_registry", base_dir / "model_registry.py"),
@@ -46,7 +47,7 @@ def _sync_hot_modules():
         if mod_obj is not None and (first_sync or prev_mtime != cur_mtime or upstream_reloaded):
             try:
                 importlib.reload(mod_obj)
-                if mod_name in ("nlp_engine", "db", "utils", "failure_classifier", "model_registry"):
+                if mod_name in ("theme", "nlp_engine", "db", "utils", "failure_classifier", "model_registry"):
                     upstream_reloaded = True
             except Exception:
                 pass
@@ -57,7 +58,7 @@ if os.getenv("KALITE360_HOT_RELOAD", "0") == "1":
     _sync_hot_modules()
 
 from db import init_db, authenticate, get_last_update_info, get_complaints_cache_token
-
+from theme import is_dark_mode, inject_theme_css, toggle_theme_mode
 st.set_page_config(page_title="Kalite360 Fabrika", page_icon="🏭", layout="wide")
 
 init_db()
@@ -117,6 +118,12 @@ if st.session_state.get("page_nav") not in VALID_PAGES:
     st.session_state["page_nav"] = "Dashboard"
 
 # --- CSS VE YAN MENÜ (SIDEBAR) TASARIMI ---
+_dark_active = is_dark_mode()
+_tr_inner_fill = "#222E3B" if _dark_active else "#f8fbff"
+_tr_title_fill = "#F1F5F9" if _dark_active else "#0f172a"
+_tr_acc_fill = "#2695E8" if _dark_active else "#0284c7"
+_tr_sub_fill = "#A8B5C5" if _dark_active else "#475569"
+
 _TRANSITION_LOGO_SVG = (
     '<svg xmlns="http://www.w3.org/2000/svg" width="290" height="86" viewBox="0 0 290 86" fill="none">'
     '<defs>'
@@ -128,14 +135,14 @@ _TRANSITION_LOGO_SVG = (
     '</linearGradient>'
     '</defs>'
     '<circle cx="42" cy="46" r="22" stroke="url(#k360_tr_g1)" stroke-width="10.5" stroke-linecap="round" stroke-dasharray="110 32"/>'
-    '<circle cx="42" cy="46" r="11.5" fill="#f8fbff" stroke="url(#k360_tr_g2)" stroke-width="3.2"/>'
+    f'<circle cx="42" cy="46" r="11.5" fill="{_tr_inner_fill}" stroke="url(#k360_tr_g2)" stroke-width="3.2"/>'
     '<circle cx="55" cy="33" r="3.8" fill="#0284c7"/>'
     '<circle cx="63.5" cy="24.5" r="4.8" fill="#0ea5e9"/>'
     '<path d="M47.5 40.5L55 33" stroke="#0284c7" stroke-width="2.7" stroke-linecap="round"/>'
-    '<text x="84" y="47" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="29" font-weight="800" letter-spacing="-0.6" fill="#0f172a">'
-    'Kalite<tspan fill="#0284c7">360</tspan>'
+    f'<text x="84" y="47" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="29" font-weight="800" letter-spacing="-0.6" fill="{_tr_title_fill}">'
+    f'Kalite<tspan fill="{_tr_acc_fill}">360</tspan>'
     '</text>'
-    '<text x="85" y="66" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="13.5" font-weight="600" fill="#475569">'
+    f'<text x="85" y="66" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="13.5" font-weight="600" fill="{_tr_sub_fill}">'
     'Veriden Kaliteye'
     '</text>'
     '</svg>'
@@ -309,8 +316,28 @@ st.markdown("""<style>
         border: 1px solid #8CB4D1 !important;
         border-radius: 12px;
         padding: 12px 14px;
-        margin-bottom: 18px;
+        margin-bottom: 10px;
         box-shadow: 0 4px 12px rgba(0, 0, 0, 0.05);
+    }
+    with st.sidebar.container(key="k360_theme_toggle_wrap"):
+    btn_theme_lbl = "☀️ Açık Moda Geç" if is_dark_mode() else "🌙 Karanlık Moda Geç"
+    if st.button(btn_theme_lbl, key="btn_toggle_theme_sidebar", use_container_width=True):
+        toggle_theme_mode()
+        st.rerun()
+    .sidebar-user-title {
+        font-size: 1.02rem;
+        font-weight: 800;
+        color: #0f172a;
+        margin-bottom: 3px;
+    }
+    .sidebar-user-meta {
+        font-size: 0.84rem;
+        color: #1e293b;
+        font-weight: 600;
+    }
+    .sidebar-user-role {
+        color: #0284c7;
+        font-weight: 700;
     }
 
     /* 4. Şık Menü Sekme Butonları (Yuvarlak Noktasız, Sola Hizalı, Net Yazılı) */
@@ -463,22 +490,23 @@ def login():
     from textwrap import dedent
 
     canvas_url, factory_url = _load_login_bg_urls()
+    ic_stroke = "#A8B5C5" if is_dark_mode() else "#2b466b"
 
     user_svg = "data:image/svg+xml;base64," + base64.b64encode(
-        ("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' "
-         "fill='none' stroke='#2b466b' stroke-width='1.9' "
+        (f"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' "
+         f"fill='none' stroke='{ic_stroke}' stroke-width='1.9' "
          "stroke-linecap='round' stroke-linejoin='round'>"
          "<circle cx='12' cy='8' r='4'/>"
          "<path d='M5 20v-1.2a7 7 0 0 1 14 0V20'/>"
          "</svg>").encode("utf-8")
     ).decode("ascii")
     lock_svg = "data:image/svg+xml;base64," + base64.b64encode(
-        ("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' "
-         "fill='none' stroke='#2b466b' stroke-width='1.9' "
+        (f"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' "
+         f"fill='none' stroke='{ic_stroke}' stroke-width='1.9' "
          "stroke-linecap='round' stroke-linejoin='round'>"
          "<rect x='5' y='11' width='14' height='10' rx='2.2'/>"
          "<path d='M8 11V7.5a4 4 0 0 1 8 0V11'/>"
-         "<circle cx='12' cy='16' r='1.1' fill='#2b466b'/>"
+         f"<circle cx='12' cy='16' r='1.1' fill='{ic_stroke}'/>"
          "</svg>").encode("utf-8")
     ).decode("ascii")
     login_btn_svg = "data:image/svg+xml;base64," + base64.b64encode(
@@ -784,8 +812,12 @@ def login():
       .st-key-login_form_card [data-testid="stTextInput"] button {
         background:transparent !important;
         border:0 !important;
-        color:#5c7293 !important;
+        color:#475569 !important;
         box-shadow:none !important;
+      }
+      .st-key-login_form_card [data-testid="stTextInput"] button svg {
+        color:#475569 !important;
+        fill:#475569 !important;
       }
       .st-key-login_form_card .st-key-login_username input,
       .st-key-login_form_card input[aria-label="Kullanıcı Adı"],
@@ -897,10 +929,11 @@ def login():
               .replace("__LOGIN_BTN_SVG__", login_btn_svg))
     st.markdown(dedent(css), unsafe_allow_html=True)
 
-    logo_svg = """<svg class="k360-mark" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    mark_fill = "#222E3B" if is_dark_mode() else "#f3f9ff"
+    logo_svg = f"""<svg class="k360-mark" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
       <defs><linearGradient id="k360_login_grad" x1="8" y1="8" x2="56" y2="56" gradientUnits="userSpaceOnUse"><stop stop-color="#089fe0"/><stop offset="1" stop-color="#0667b2"/></linearGradient></defs>
       <circle cx="30" cy="34" r="21" stroke="url(#k360_login_grad)" stroke-width="10" stroke-linecap="round" stroke-dasharray="105 30"/>
-      <circle cx="30" cy="34" r="11" fill="#f3f9ff" stroke="#7ccdf0" stroke-width="3"/>
+      <circle cx="30" cy="34" r="11" fill="{mark_fill}" stroke="#7ccdf0" stroke-width="3"/>
       <circle cx="42" cy="22" r="3.5" fill="#078cc8"/>
       <circle cx="50" cy="14" r="4.5" fill="#0ea5e9"/>
       <path d="M35 29L42 22" stroke="#0284c7" stroke-width="2.5" stroke-linecap="round"/>
@@ -978,6 +1011,8 @@ def login():
                     </div>
                     """), unsafe_allow_html=True)
 
+    inject_theme_css(factory_bg_url=factory_url)
+
 
 if not st.session_state.user:
     login()
@@ -986,6 +1021,7 @@ if not st.session_state.user:
 user = st.session_state.user
 
 # Kalite360 Logosu + Kullanıcı Kartı
+_sb_logo_fill = "#222E3B" if is_dark_mode() else "#f8fafc"
 st.sidebar.markdown(f"""
 <div class="kalite360-logo-wrap">
     <svg width="52" height="52" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
@@ -1000,7 +1036,7 @@ st.sidebar.markdown(f"""
             </linearGradient>
         </defs>
         <circle cx="30" cy="34" r="21" stroke="url(#k360_grad1)" stroke-width="10" stroke-linecap="round" stroke-dasharray="105 30"/>
-        <circle cx="30" cy="34" r="11" fill="#f8fafc" stroke="url(#k360_grad2)" stroke-width="3"/>
+        <circle cx="30" cy="34" r="11" fill="{_sb_logo_fill}" stroke="url(#k360_grad2)" stroke-width="3"/>
         <circle cx="42" cy="22" r="3.5" fill="#0284c7"/>
         <circle cx="50" cy="14" r="4.5" fill="#0ea5e9"/>
         <path d="M35 29L42 22" stroke="#0284c7" stroke-width="2.5" stroke-linecap="round"/>
@@ -1011,8 +1047,8 @@ st.sidebar.markdown(f"""
     </div>
 </div>
 <div class="sidebar-user-card">
-    <div style="font-size: 1.02rem; font-weight: 800; color: #0f172a; margin-bottom: 3px;">Kalite360</div>
-    <div style="font-size: 0.84rem; color: #1e293b; font-weight: 600;">{user["full_name"]} <span style="color:#0284c7; font-weight: 700;">• {user["role"]}</span></div>
+    <div class="sidebar-user-title">Kalite360</div>
+    <div class="sidebar-user-meta">{user["full_name"]} <span class="sidebar-user-role">• {user["role"]}</span></div>
 </div>
 """, unsafe_allow_html=True)
 
@@ -1071,3 +1107,6 @@ elif page == "Kullanım Kılavuzu":
 # SOHBET ASİSTANI BİLEŞENİ
 import ai_chat_widget
 ai_chat_widget.render_chat()
+
+# MERKEZİ TEMA YÖNETİMİ (TÜM SAYFA VE ALT BİLEŞENLERDE TUTARLI KARANLIK / AÇIK MOD)
+inject_theme_css()

@@ -4,7 +4,7 @@ import streamlit as st
 import pandas as pd
 from datetime import datetime
 from db import db, actions, communications, log
-from utils import query_ollama_chat
+from utils import query_ollama_chat, get_last_ai_error
 
 RESPONSE_PURPOSES = [
     "Otomatik (Şikâyet Durumuna Göre)",
@@ -661,6 +661,8 @@ def generate_customer_response_draft(
             )
 
     clean_plain_text = draft_text.replace("**", "")
+    llm_used = False
+    llm_error = ""
 
     if use_llm:
         llm_prompt = f"""Aşağıdaki şikâyet verilerine ve şablon taslağa dayanarak müşteriye gönderilecek profesyonel bir Türkçe geri dönüş metni yaz.
@@ -697,8 +699,11 @@ Sadece müşteriye gönderilecek nihai metni yaz, başına veya sonuna açıklam
             model=st.session_state.get("selected_ollama_model"),
             temperature=0.25
         )
-        if llm_out:
-            clean_plain_text = llm_out.strip()
+        if llm_out and str(llm_out).strip():
+            clean_plain_text = str(llm_out).strip()
+            llm_used = True
+        else:
+            llm_error = get_last_ai_error() or "Aktif AI modeli bağlı olmadığı için kurumsal şablon motoruyla üretildi."
 
     return {
         "subject": subject,
@@ -709,4 +714,6 @@ Sadece müşteriye gönderilecek nihai metni yaz, başına veya sonuna açıklam
         "length_opt": length_opt,
         "guardrail_warnings": guardrail_warnings,
         "context": ctx,
+        "llm_used": llm_used,
+        "llm_error": llm_error,
     }

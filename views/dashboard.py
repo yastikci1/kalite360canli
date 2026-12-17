@@ -19,6 +19,7 @@ from db import complaints, get_complaints_cache_token
 from utils import _classify_validity_cached
 from model_registry import get_model_numbers, resolve_record_model
 from nlp_engine import calculate_nlp_priority, describe_nlp_score
+from theme import is_dark_mode, get_theme_tokens, apply_plotly_theme
 
 TR_MONTH_NAMES = {
     1: "Oca", 2: "Şub", 3: "Mar", 4: "Nis", 5: "May", 6: "Haz",
@@ -200,7 +201,7 @@ def _build_product_priority_figure(
         ),
         yaxis=dict(title="", showgrid=False, automargin=True, tickfont=dict(size=12)),
     )
-    return fig
+    return apply_plotly_theme(fig)
 
 
 def render_symptom_conversion_table(summary_tbl: pd.DataFrame, total_complaints: int):
@@ -1446,7 +1447,7 @@ def _render_sikayet_tab(df: pd.DataFrame, products: list, min_date: date, max_da
                     xaxis=dict(type="category", categoryorder="array", categoryarray=trend_grouped["Ay_TR"].tolist(), showgrid=False, nticks=8),
                     yaxis=dict(showgrid=True, gridcolor="rgba(148,163,184,0.22)", rangemode="tozero"),
                 )
-                st.plotly_chart(fig_trend, use_container_width=True)
+                st.plotly_chart(apply_plotly_theme(fig_trend), use_container_width=True)
             else:
                 st.info("Trend çizecek tarih verisi bulunamadı.")
 
@@ -1483,7 +1484,7 @@ def _render_sikayet_tab(df: pd.DataFrame, products: list, min_date: date, max_da
                 xaxis=dict(range=[0, max_v * 1.34], showgrid=True, gridcolor="rgba(148,163,184,0.2)", title=""),
                 yaxis=dict(showgrid=False, title="", automargin=True),
             )
-            st.plotly_chart(fig_val, use_container_width=True)
+            st.plotly_chart(apply_plotly_theme(fig_val), use_container_width=True)
 
     # SATIR 2: Şikâyet Kategori Dağılımı & Öncelik Dağılımı
     r2_c1, r2_c2 = st.columns([1.30, 1.0], gap="medium")
@@ -1527,7 +1528,7 @@ def _render_sikayet_tab(df: pd.DataFrame, products: list, min_date: date, max_da
                     showlegend=True,
                     legend=dict(orientation="v", yanchor="middle", y=0.5, xanchor="left", x=0.57, font=dict(size=11.5), bgcolor="rgba(0,0,0,0)"),
                 )
-                st.plotly_chart(fig_pie, use_container_width=True)
+                st.plotly_chart(apply_plotly_theme(fig_pie), use_container_width=True)
             else:
                 st.info("Öncelik verisi bulunamadı.")
 
@@ -1798,8 +1799,9 @@ def _render_ariza_tab(df: pd.DataFrame, products: list, min_date: date, max_date
                 f"{format_int_tr(c)} ({format_pct_tr(c / pareto_sum * 100.0, 1)})"
                 for c in reason_df_display["Adet"]
             ]
+            muted_bar_hex = get_theme_tokens()["muted_bar"]
             bar_colors = (
-                ["#ea580c" if c == selected_reason else "#cbd5e1" for c in reason_df_display["Hata Nedeni"]]
+                ["#ea580c" if c == selected_reason else muted_bar_hex for c in reason_df_display["Hata Nedeni"]]
                 if selected_reason else ["#ea580c"] * len(reason_df_display)
             )
             fig_reasons = px.bar(reason_df_display, x="Adet", y="Hata Nedeni", orientation="h", text="Etiket")
@@ -1818,7 +1820,7 @@ def _render_ariza_tab(df: pd.DataFrame, products: list, min_date: date, max_date
                 margin=dict(l=8, r=85, t=6, b=8), height=380,
                 clickmode="event+select",
             )
-            st.plotly_chart(fig_reasons, use_container_width=True, on_select="rerun", key=chart_key)
+            st.plotly_chart(apply_plotly_theme(fig_reasons), use_container_width=True, on_select="rerun", key=chart_key)
 
     with a1_c2:
         with st.container(key="dash_chart_a2"):
@@ -1851,7 +1853,7 @@ def _render_ariza_tab(df: pd.DataFrame, products: list, min_date: date, max_date
                 xaxis=dict(range=[0, max_g * 1.30], showgrid=True, gridcolor="rgba(148,163,184,0.2)", title=""),
                 yaxis=dict(showgrid=False, title="", automargin=True, tickfont=dict(size=11)),
             )
-            st.plotly_chart(fig_grp, use_container_width=True)
+            st.plotly_chart(apply_plotly_theme(fig_grp), use_container_width=True)
 
     # SATIR 2: Arıza Trendi & Üretici Raporu Kelime Bulutu
     a2_c1, a2_c2 = st.columns([1.12, 1.0], gap="medium")
@@ -1888,7 +1890,7 @@ def _render_ariza_tab(df: pd.DataFrame, products: list, min_date: date, max_date
                     xaxis=dict(type="category", categoryorder="array", categoryarray=m_df["Ay_TR"].tolist(), showgrid=False, nticks=8),
                     yaxis=dict(title="Vaka Adedi", showgrid=True, gridcolor="rgba(148,163,184,0.22)", rangemode="tozero"),
                 )
-                st.plotly_chart(fig_ft, use_container_width=True)
+                st.plotly_chart(apply_plotly_theme(fig_ft), use_container_width=True)
             else:
                 st.info("Trend çizecek yeterli veri bulunamadı.")
 
@@ -1903,11 +1905,19 @@ def _render_ariza_tab(df: pd.DataFrame, products: list, min_date: date, max_date
             if wc_items:
                 max_w, min_w = max(w for _, w in wc_items), min(w for _, w in wc_items)
                 span_w = max(1, max_w - min_w)
-                palette = [
-                    "#b45309", "#1d4ed8", "#0f766e", "#be123c", "#4338ca", "#0369a1",
-                    "#15803d", "#6d28d9", "#c2410c", "#334155", "#0e7490", "#7e22ce",
-                    "#9a3412", "#1e40af", "#047857", "#9f1239",
-                ]
+                palette = (
+                    [
+                        "#FBBF24", "#60A5FA", "#2DD4BF", "#FB7185", "#A5B4FC", "#38BDF8",
+                        "#4ADE80", "#C084FC", "#FB923C", "#E2E8F0", "#67E8F9", "#D8B4FE",
+                        "#FDBA74", "#93C5FD", "#6EE7B7", "#FDA4AF",
+                    ]
+                    if is_dark_mode()
+                    else [
+                        "#b45309", "#1d4ed8", "#0f766e", "#be123c", "#4338ca", "#0369a1",
+                        "#15803d", "#6d28d9", "#c2410c", "#334155", "#0e7490", "#7e22ce",
+                        "#9a3412", "#1e40af", "#047857", "#9f1239",
+                    ]
+                )
                 chips_html = []
                 for i, (w, cnt) in enumerate(wc_items):
                     ratio = ((cnt - min_w) / span_w) ** 0.65 if span_w > 0 else 0.5
@@ -1940,7 +1950,8 @@ def _render_ariza_tab(df: pd.DataFrame, products: list, min_date: date, max_date
 
         oranlar = pareto_data["Kümülatif %"].tolist()
         cutoff_idx = next((idx for idx, oran in enumerate(oranlar) if oran >= 80.0), len(oranlar) - 1)
-        pareto_bar_colors = ["#f97316" if idx <= cutoff_idx else "#cbd5e1" for idx in range(len(pareto_data))]
+        muted_pareto_hex = get_theme_tokens()["muted_bar"]
+        pareto_bar_colors = ["#f97316" if idx <= cutoff_idx else muted_pareto_hex for idx in range(len(pareto_data))]
 
         fig_pareto = go.Figure()
         fig_pareto.add_trace(go.Bar(
@@ -1974,7 +1985,7 @@ def _render_ariza_tab(df: pd.DataFrame, products: list, min_date: date, max_date
             yaxis=dict(title="Bulgu Adedi", showgrid=True, gridcolor="rgba(148,163,184,0.2)"),
             yaxis2=dict(title="Kümülatif Etki (%)", overlaying="y", side="right", range=[0, 106], showgrid=False),
         )
-        st.plotly_chart(fig_pareto, use_container_width=True)
+        st.plotly_chart(apply_plotly_theme(fig_pareto), use_container_width=True)
 
     # SATIR 4: Sınıflandırma Kanıt Kaynağı & Kök Neden Durumu
     a4_c1, a4_c2 = st.columns(2, gap="medium")
@@ -2002,7 +2013,7 @@ def _render_ariza_tab(df: pd.DataFrame, products: list, min_date: date, max_date
                 xaxis=dict(range=[0, max_s * 1.34], showgrid=True, gridcolor="rgba(148,163,184,0.2)", title=""),
                 yaxis=dict(showgrid=False, title="", automargin=True, tickfont=dict(size=11)),
             )
-            st.plotly_chart(fig_src, use_container_width=True)
+            st.plotly_chart(apply_plotly_theme(fig_src), use_container_width=True)
 
     with a4_c2:
         with st.container(key="dash_chart_a7"):
@@ -2028,7 +2039,7 @@ def _render_ariza_tab(df: pd.DataFrame, products: list, min_date: date, max_date
                 xaxis=dict(range=[0, max_cs * 1.34], showgrid=True, gridcolor="rgba(148,163,184,0.2)", title=""),
                 yaxis=dict(showgrid=False, title="", automargin=True, tickfont=dict(size=11)),
             )
-            st.plotly_chart(fig_cs, use_container_width=True)
+            st.plotly_chart(apply_plotly_theme(fig_cs), use_container_width=True)
 
 
 def render(mode: str = "sikayet"):

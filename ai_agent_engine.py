@@ -645,6 +645,24 @@ def process_ai_query(prompt: str, user: dict) -> str:
         st.session_state["draft_length"] = res["length_opt"]
         st.session_state[f"draft_editor_text_{cid}"] = res["draft_text"]
         st.session_state[f"draft_last_meta_{cid}"] = res
+        draft_store = st.session_state.setdefault("k360_draft_store", {})
+        prev_ver = int((draft_store.get(cid) or {}).get("ver", 0))
+        draft_store[cid] = {
+            "text": res["draft_text"],
+            "subject": res.get("subject", ""),
+            "resolved_purpose": res["resolved_purpose"],
+            "purpose_param": intent_draft["purpose"],
+            "channel": res["channel"],
+            "tone": res["tone"],
+            "length_opt": res["length_opt"],
+            "extra_inst": raw_prompt,
+            "use_llm": use_llm_flag,
+            "llm_used": bool(res.get("llm_used")),
+            "llm_error": res.get("llm_error", ""),
+            "guardrail_warnings": res.get("guardrail_warnings", []),
+            "ver": prev_ver + 1,
+            "expanded_edit": False,
+        }
 
         ctx = res["context"]
         warn_block = "\n".join(res["guardrail_warnings"]) + "\n\n" if res["guardrail_warnings"] else ""

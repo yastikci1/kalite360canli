@@ -3,6 +3,8 @@ import time
 import json
 import re
 import socket
+import logging
+from pathlib import Path
 from functools import lru_cache
 from urllib.parse import urlparse
 import requests
@@ -713,3 +715,143 @@ def notify_new_complaint(cid):
             f"Şikâyetiniz kaydedildi: {item['complaint_no']}",
             f"Merhaba {item['contact'] or item['customer']},\n\nŞikâyetiniz kaydedilmiştir. Referans numaranız: {item['complaint_no']}.\n\nSaygılarımızla"
         )
+
+
+# ============================================================================
+# PDF RAPORLAMA YARDIMCILARI (SUNUCU TARAFLI TÜRKÇE FONT & METİN BÖLÜCÜ)
+# ============================================================================
+
+_PDF_LOGGER = logging.getLogger("kalite360.pdf")
+
+
+def get_pdf_logger() -> logging.Logger:
+    return _PDF_LOGGER
+
+
+def sanitize_pdf_filename(raw_name: str, prefix: str = "Rapor") -> str:
+    tr_map = str.maketrans("çÇğĞıİöÖşŞüÜ", "cCgGiIoOsSuU")
+    cleaned = str(raw_name or "").strip().translate(tr_map)
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", cleaned).strip("_.")
+    if not cleaned:
+        cleaned = "Kalite360"
+    if cleaned.lower().endswith(".pdf"):
+        cleaned = cleaned[:-4]
+    return f"{prefix}_{cleaned}.pdf" if prefix else f"{cleaned}.pdf"
+
+
+def register_turkish_pdf_fonts() -> tuple[str, str, str]:
+    """Windows, Linux (Streamlit Cloud) ve macOS ortamlarında Türkçe karakter destekli TTF font ailesini kaydeder."""
+    import reportlab
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+
+    registered = set(pdfmetrics.getRegisteredFontNames())
+    if "K360Sans" in registered and "K360Sans-Bold" in registered:
+        it_name = "K360Sans-Italic" if "K360Sans-Italic" in registered else "K360Sans"
+        return "K360Sans", "K360Sans-Bold", it_name
+
+    rl_fonts_dir = Path(reportlab.__file__).resolve().parent / "fonts"
+    candidates = [
+        # Windows
+        ("C:/Windows/Fonts/arial.ttf", "C:/Windows/Fonts/arialbd.ttf", "C:/Windows/Fonts/ariali.ttf", "C:/Windows/Fonts/arialbi.ttf"),
+        ("C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/segoeuib.ttf", "C:/Windows/Fonts/segoeuii.ttf", "C:/Windows/Fonts/segoeuiz.ttf"),
+        # Linux / Debian / Ubuntu (Streamlit Community Cloud)
+        (
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-BoldOblique.ttf",
+        ),
+        (
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Italic.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-BoldItalic.ttf",
+        ),
+        (
+            "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeSansOblique.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeSansBoldOblique.ttf",
+        ),
+        # macOS
+        (
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+            "/System/Library/Fonts/Supplemental/Arial Italic.ttf",
+            "/System/Library/Fonts/Supplemental/Arial Bold Italic.ttf",
+        ),
+        # ReportLab gömülü Bitstream Vera Sans (tüm işletim sistemlerinde %100 garantili Türkçe glif desteği)
+        (
+            str(rl_fonts_dir / "Vera.ttf"),
+            str(rl_fonts_dir / "VeraBd.ttf"),
+            str(rl_fonts_dir / "VeraIt.ttf"),
+            str(rl_fonts_dir / "VeraBI.ttf"),
+        ),
+    ]
+
+    for reg_p, bd_p, it_p, bi_p in candidates:
+        if os.path.isfile(reg_p) and os.path.isfile(bd_p):
+            try:
+                pdfmetrics.registerFont(TTFont("K360Sans", reg_p))
+                pdfmetrics.registerFont(TTFont("K360Sans-Bold", bd_p))
+                if os.path.isfile(it_p):
+                    pdfmetrics.registerFont(TTFont("K360Sans-Italic", it_p))
+                    it_name = "K360Sans-Italic"
+                else:
+                    it_name = "K360Sans"
+                if os.path.isfile(bi_p):
+                    pdfmetrics.registerFont(TTFont("K360Sans-BoldItalic", bi_p))
+                    bi_name = "K360Sans-BoldItalic"
+                else:
+                    bi_name = "K360Sans-Bold"
+                pdfmetrics.registerFontFamily(
+                    "K360Sans",
+                    normal="K360Sans",
+                    bold="K360Sans-Bold",
+                    italic=it_name,
+                    boldItalic=bi_name,
+                )
+                return "K360Sans", "K360Sans-Bold", it_name
+            except Exception as exc:
+                _PDF_LOGGER.warning("TTF font yüklenemedi (%s): %s", reg_p, exc)
+
+    return "Helvetica", "Helvetica-Bold", "Helvetica-Oblique"
+
+
+def split_pdf_text_chunks(val, max_chars: int = 1200) -> list[str]:
+    """Çok uzun paragrafları A4 tablo hücresi taşmasını (LayoutError) önleyecek şekilde cümle/satır sınırlarından böler."""
+    raw = str(val if val is not None and str(val).strip() != "" else "-").strip()
+    if len(raw) <= max_chars:
+        return [raw]
+
+    chunks = []
+    for para in raw.splitlines():
+        p = para.strip()
+        if not p:
+            continue
+        while len(p) > max_chars:
+            window = p[:max_chars]
+            cut = max(window.rfind(". "), window.rfind("; "), window.rfind("! "), window.rfind("? "))
+            if cut < int(max_chars * 0.45):
+                cut = window.rfind(" ")
+            if cut <= 0:
+                cut = max_chars
+            else:
+                cut += 1
+            chunks.append(p[:cut].strip())
+            p = p[cut:].strip()
+        if p:
+            chunks.append(p)
+
+    if not chunks:
+        return [raw[:max_chars]]
+
+    # Küçük ardışık parçaları max_chars sınırını aşmadan birleştir
+    merged = []
+    for ch in chunks:
+        if merged and (len(merged[-1]) + 1 + len(ch)) <= max_chars:
+            merged[-1] = f"{merged[-1]}\n{ch}"
+        else:
+            merged.append(ch)
+    return merged

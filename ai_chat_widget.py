@@ -1,8 +1,10 @@
 import base64
 import json
+from html import escape
 import streamlit as st
 import streamlit.components.v1 as components
 from db import get_complaint, get_complaint_selector_options
+from theme import is_dark_mode
 from utils import (
     get_ollama_status,
     test_gemini_connection,
@@ -25,28 +27,41 @@ def _svg_uri(svg_xml: str) -> str:
 
 
 def inject_custom_css(is_fullscreen: bool = False, qa_open: bool = False):
+    dark = is_dark_mode()
+    trash_stroke = "#FCA5A5" if dark else "#dc2626"
+    fs_stroke = "#60A5FA" if dark else "#1d4ed8"
+
     trash_svg = _svg_uri(
-        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#dc2626' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round'>"
+        f"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='{trash_stroke}' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round'>"
         "<path d='M3 6h18'/><path d='M8 6V4a1.5 1.5 0 0 1 1.5-1.5h5A1.5 1.5 0 0 1 16 4v2'/>"
         "<path d='M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6'/><path d='M10 11v6M14 11v6'/></svg>"
     )
     expand_svg = _svg_uri(
-        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#1d4ed8' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'>"
+        f"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='{fs_stroke}' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'>"
         "<polyline points='15 3 21 3 21 9'/><polyline points='9 21 3 21 3 15'/>"
         "<line x1='21' y1='3' x2='14' y2='10'/><line x1='3' y1='21' x2='10' y2='14'/></svg>"
     )
     compress_svg = _svg_uri(
-        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#1d4ed8' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'>"
+        f"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='{fs_stroke}' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'>"
         "<polyline points='4 14 10 14 10 20'/><polyline points='20 10 14 10 14 4'/>"
         "<line x1='14' y1='10' x2='21' y2='3'/><line x1='3' y1='21' x2='10' y2='14'/></svg>"
     )
     fs_icon_uri = compress_svg if is_fullscreen else expand_svg
 
     bg_surface = (
-        "radial-gradient(ellipse 68% 48% at 88% 4%, rgba(203, 224, 252, 0.55) 0%, rgba(230, 241, 254, 0.24) 52%, transparent 78%),"
-        "radial-gradient(ellipse 55% 45% at 96% 92%, rgba(214, 231, 253, 0.42) 0%, transparent 70%),"
-        "linear-gradient(180deg, #f4f8fe 0%, #eff5fd 100%)"
+        "#121820"
+        if dark
+        else (
+            "radial-gradient(ellipse 68% 48% at 88% 4%, rgba(203, 224, 252, 0.55) 0%, rgba(230, 241, 254, 0.24) 52%, transparent 78%),"
+            "radial-gradient(ellipse 55% 45% at 96% 92%, rgba(214, 231, 253, 0.42) 0%, transparent 70%),"
+            "linear-gradient(180deg, #f4f8fe 0%, #eff5fd 100%)"
+        )
     )
+    pop_text = "#F1F5F9" if dark else "#0f172a"
+    pop_border = "#344354" if dark else "#cfe0f5"
+    ta_bg = "#293746" if dark else "#ffffff"
+    ta_fg = "#F1F5F9" if dark else "#0f294d"
+    ta_border = "#344354" if dark else "#cbd5e1"
 
     if is_fullscreen:
         chat_h = "calc(100vh - 455px)" if qa_open else "calc(100vh - 290px)"
@@ -59,11 +74,11 @@ def inject_custom_css(is_fullscreen: bool = False, qa_open: bool = False):
         }}
         div[data-baseweb="popover"]:has(.k360-ai-pop-marker) > div,
         div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) {{
-            background: {bg_surface} !important; color: #0f172a !important;
+            background: {bg_surface} !important; color: {pop_text} !important;
             width: calc(100vw - 20px) !important; min-width: calc(100vw - 20px) !important;
             max-width: calc(100vw - 20px) !important; height: calc(100vh - 100px) !important;
             max-height: calc(100vh - 100px) !important; border-radius: 20px !important;
-            border: 1px solid #cfe0f5 !important;
+            border: 1px solid {pop_border} !important;
             box-shadow: 0 24px 60px rgba(15, 38, 74, 0.28), 0 4px 16px rgba(15, 38, 74, 0.12) !important;
             padding: 18px 24px !important; overflow-y: auto !important;
         }}"""
@@ -73,11 +88,11 @@ def inject_custom_css(is_fullscreen: bool = False, qa_open: bool = False):
         div[data-baseweb="popover"]:has(.k360-ai-pop-marker) {{ z-index: 999999 !important; }}
         div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker),
         div[data-baseweb="popover"]:has(.k360-ai-pop-marker) > div {{
-            background: {bg_surface} !important; color: #0f172a !important;
-            width: 52vw !important; min-width: min(580px, calc(100vw - 24px)) !important;
-            max-width: calc(100vw - 24px) !important; height: 85vh !important;
-            max-height: calc(100vh - 50px) !important; border-radius: 20px !important;
-            border: 1px solid #cfe0f5 !important;
+            background: {bg_surface} !important; color: {pop_text} !important;
+            width: 54vw !important; min-width: min(600px, calc(100vw - 20px)) !important;
+            max-width: calc(100vw - 20px) !important; height: 87vh !important;
+            max-height: calc(100vh - 42px) !important; border-radius: 20px !important;
+            border: 1px solid {pop_border} !important;
             box-shadow: 0 24px 58px rgba(15, 38, 74, 0.26), 0 4px 14px rgba(15, 38, 74, 0.12) !important;
             padding: 16px 20px !important; overflow-y: auto !important;
         }}"""
@@ -98,8 +113,8 @@ def inject_custom_css(is_fullscreen: bool = False, qa_open: bool = False):
             width: 64px !important; min-width: 64px !important; max-width: 64px !important;
             height: 64px !important; min-height: 64px !important; max-height: 64px !important;
             border-radius: 50% !important;
-            background: linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%) !important;
-            color: #ffffff !important; border: 2px solid #ffffff !important;
+            background: linear-gradient(135deg, #2695E8 0%, #1d4ed8 100%) !important;
+            color: #ffffff !important; border: 2px solid {"#344354" if dark else "#ffffff"} !important;
             box-shadow: 0 8px 24px rgba(37,99,235,0.42), 0 2px 6px rgba(15,38,74,0.18) !important;
             display: flex !important; align-items: center !important; justify-content: center !important;
             padding: 0 !important; margin: 0 !important; cursor: pointer !important;
@@ -124,7 +139,7 @@ def inject_custom_css(is_fullscreen: bool = False, qa_open: bool = False):
         }}
         .k360-ai-hdr-badge {{
             width: 42px; height: 42px; flex: 0 0 42px; border-radius: 12px;
-            background: linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%);
+            background: linear-gradient(135deg, #2695E8 0%, #1d4ed8 100%);
             box-shadow: 0 6px 16px rgba(37, 99, 235, 0.25), inset 0 1px 1px rgba(255, 255, 255, 0.28);
             display: inline-flex; align-items: center; justify-content: center; color: #ffffff;
         }}
@@ -136,6 +151,9 @@ def inject_custom_css(is_fullscreen: bool = False, qa_open: bool = False):
         }}
         .k360-ai-hdr-sub {{
             font-size: 0.78rem; font-weight: 500; color: #5a7194; margin: 2px 0 0 0;
+        }}
+        .k360-qa-hdr {{
+            font-size: 12px; font-weight: 800; color: #0b2447; margin-bottom: 6px;
         }}
         .k360-ai-status-pill {{
             display: inline-flex; align-items: center; gap: 6px;
@@ -151,8 +169,8 @@ def inject_custom_css(is_fullscreen: bool = False, qa_open: bool = False):
         .k360-ai-status-dot {{
             width: 7.5px; height: 7.5px; border-radius: 50%; display: inline-block;
         }}
-        .k360-ai-status-pill.ready .k360-ai-status-dot {{ background: #10b981; }}
-        .k360-ai-status-pill.fallback .k360-ai-status-dot {{ background: #f59e0b; }}
+        .k360-ai-status-pill.ready .k360-ai-status-dot {{ background: #22C55E; }}
+        .k360-ai-status-pill.fallback .k360-ai-status-dot {{ background: #F59E0B; }}
 
         /* Küçült / Tam Ekran Butonu */
         div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) .st-key-btn_toggle_ai_fullscreen button {{
@@ -224,13 +242,10 @@ def inject_custom_css(is_fullscreen: bool = False, qa_open: bool = False):
 
         /* AI Aktif Toggle */
         div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) [data-testid="stCheckbox"] label p {{
-            font-size: 13px !important; font-weight: 700 !important; color: #0f294d !important;
+            font-size: 13px !important; font-weight: 700 !important;
         }}
         div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) label[data-baseweb="checkbox"]:has(input:checked) > div:first-child {{
-            background-color: #2563eb !important; border-color: #2563eb !important;
-        }}
-        div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) label[data-baseweb="checkbox"]:not(:has(input:checked)) > div:first-child {{
-            background-color: #cbd5e1 !important; border-color: #cbd5e1 !important;
+            background-color: #2695E8 !important; border-color: #2695E8 !important;
         }}
 
         /* Temizle Butonu */
@@ -289,7 +304,7 @@ def inject_custom_css(is_fullscreen: bool = False, qa_open: bool = False):
             color: #ffffff !important; font-weight: 700 !important;
         }}
 
-        /* Expander & Form Girdileri */
+        /* Expander & Form Girdileri (-webkit-text-fill-color Korumalı) */
         div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) [data-testid="stExpander"] {{
             background: #ffffff !important; border: 1px solid #dbe7f7 !important;
             border-radius: 14px !important; box-shadow: 0 4px 16px rgba(15, 52, 108, 0.045) !important;
@@ -300,16 +315,36 @@ def inject_custom_css(is_fullscreen: bool = False, qa_open: bool = False):
         }}
         div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) [data-testid="stTextInput"] [data-baseweb="input"],
         div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) [data-testid="stSelectbox"] [data-baseweb="select"] > div,
-        div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) [data-testid="stDateInput"] [data-baseweb="input"],
-        div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) [data-testid="stTextArea"] textarea {{
+        div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) [data-testid="stDateInput"] [data-baseweb="input"] {{
             background-color: #f3f7fd !important; border: 1px solid #dce6f5 !important;
             border-radius: 10px !important; box-shadow: none !important; color: #0f294d !important;
+        }}
+        div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) [data-testid="stTextArea"] [data-baseweb="textarea"],
+        div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) [data-testid="stTextArea"] [data-baseweb="base-input"] {{
+            background-color: {ta_bg} !important;
+            border-color: {ta_border} !important;
+            border-radius: 11px !important;
+        }}
+        div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) [data-testid="stTextArea"] textarea {{
+            background-color: {ta_bg} !important;
+            border: 1px solid {ta_border} !important;
+            border-radius: 11px !important;
+            box-shadow: none !important;
+            color: {ta_fg} !important;
+            -webkit-text-fill-color: {ta_fg} !important;
+            caret-color: #2695E8 !important;
+            opacity: 1 !important;
+            font-size: 13.6px !important;
+            line-height: 1.6 !important;
+            padding: 12px 14px !important;
+            overflow-y: auto !important;
+            resize: vertical !important;
         }}
         div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) [data-testid="stTextInput"] [data-baseweb="input"]:focus-within,
         div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) [data-testid="stSelectbox"] [data-baseweb="select"] > div:focus-within,
         div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) [data-testid="stTextArea"] textarea:focus {{
-            border-color: #2563eb !important; background-color: #f9fbff !important;
-            box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.11) !important;
+            border-color: #2695E8 !important;
+            box-shadow: 0 0 0 3px rgba(38, 149, 232, 0.16) !important;
         }}
         div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) [data-testid="stRadio"] [role="radiogroup"] {{
             gap: 10px !important;
@@ -383,7 +418,7 @@ def inject_custom_css(is_fullscreen: bool = False, qa_open: bool = False):
         }}
         div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) .st-key-chat_composer_bar [data-testid="stTextInput"] input {{
             background: transparent !important; border: none !important; box-shadow: none !important;
-            height: 38px !important; padding: 0 6px !important; font-size: 13.5px !important; color: #0f294d !important;
+            height: 38px !important; padding: 0 6px !important; font-size: 13.5px !important;
         }}
 
         /* Mavi Yuvarlak + ve ↑ Butonları */
@@ -424,34 +459,134 @@ def inject_custom_css(is_fullscreen: bool = False, qa_open: bool = False):
             background: #e8f2fe !important; border-color: #2563eb !important; color: #1d4ed8 !important;
         }}
 
-        /* Müşteri Geri Dönüşü Bilgi Şeridi */
+        /* Müşteri Geri Dönüşü Bilgi Şeridi ve Profesyonel Yanıt Editörü Kartı */
         .k360-ai-ctx-strip {{
             background: #ffffff; border: 1px solid #dbe7f7; border-radius: 12px;
-            padding: 9px 14px; margin: 4px 0 10px 0;
-            display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
-            font-size: 12.5px; color: #334155; box-shadow: 0 3px 10px rgba(15, 52, 108, 0.04);
+            padding: 8px 13px; margin: 2px 0 8px 0;
+            display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+            font-size: 12.2px; color: #334155; box-shadow: 0 3px 10px rgba(15, 52, 108, 0.04);
         }}
         .k360-ai-ctx-strip strong {{ color: #0b2447; }}
         .k360-ai-ctx-tag {{
             background: #eff6ff; border: 1px solid #cfe1f8; color: #1d4ed8;
             padding: 2px 8px; border-radius: 7px; font-weight: 700; font-size: 11.5px;
         }}
+        div[data-testid="stPopoverBody"]:has(.k360-ai-pop-marker) .st-key-k360_draft_editor_card {{
+            background: {"#222E3B" if dark else "#ffffff"} !important;
+            border: 1.5px solid {"#344354" if dark else "#c9ddf5"} !important;
+            border-radius: 16px !important;
+            padding: 14px 16px 12px 16px !important;
+            margin: 8px 0 10px 0 !important;
+            box-shadow: {"0 8px 24px rgba(0,0,0,0.28)" if dark else "0 8px 24px rgba(15, 52, 108, 0.06)"} !important;
+        }}
+        .k360-draft-hdr {{
+            display: flex; align-items: center; justify-content: space-between;
+            gap: 10px; flex-wrap: wrap; margin-bottom: 8px;
+        }}
+        .k360-draft-hdr-title {{
+            font-size: 0.98rem; font-weight: 800; color: {"#F1F5F9" if dark else "#0b2447"};
+            display: inline-flex; align-items: center; gap: 7px; margin: 0;
+        }}
+        .k360-draft-chip {{
+            display: inline-flex; align-items: center; gap: 5px;
+            background: {"rgba(38, 149, 232, 0.18)" if dark else "#eff6ff"};
+            border: 1px solid {"rgba(38, 149, 232, 0.42)" if dark else "#bfdbfe"};
+            color: {"#7DD3FC" if dark else "#1d4ed8"};
+            padding: 3px 9px; border-radius: 999px; font-size: 11.3px; font-weight: 750;
+        }}
+        .k360-draft-subj-bar {{
+            background: {"#1B2531" if dark else "#f4f8fe"};
+            border: 1px solid {"#344354" if dark else "#dbe7f7"};
+            border-radius: 9px; padding: 6px 11px; margin-bottom: 8px;
+            font-size: 12.2px; color: {"#F1F5F9" if dark else "#1e3a5f"};
+            overflow-wrap: anywhere;
+        }}
+        .k360-draft-meta-bar {{
+            background: {"#1B2531" if dark else "#f8fbff"};
+            border: 1px solid {"#344354" if dark else "#dbe7f7"};
+            border-radius: 10px; padding: 8px 12px; margin-top: 6px;
+            display: flex; align-items: center; justify-content: space-between;
+            gap: 8px 14px; flex-wrap: wrap;
+            font-size: 12px; color: {"#A8B5C5" if dark else "#475569"};
+        }}
+        .k360-draft-meta-bar strong {{
+            color: {"#F1F5F9" if dark else "#0b2447"};
+        }}
     </style>""", unsafe_allow_html=True)
 
 
 def render_copy_button(text_to_copy: str, key_suffix: str):
-    escaped = json.dumps(text_to_copy)
+    dark = is_dark_mode()
+    escaped = json.dumps(str(text_to_copy or ""))
+    btn_bg = "#293746" if dark else "linear-gradient(180deg,#ffffff 0%,#eff6ff 100%)"
+    btn_border = "#2695E8" if dark else "#93c5fd"
+    btn_color = "#7DD3FC" if dark else "#1d4ed8"
+    ok_bg = "rgba(34,197,94,0.20)" if dark else "#ecfdf5"
+    ok_border = "#22C55E" if dark else "#16a34a"
+    ok_color = "#86EFAC" if dark else "#15803d"
+
     components.html(f"""
-        <div style="margin:0;padding:0;">
-            <button id="copy_btn_{key_suffix}" onclick='navigator.clipboard.writeText({escaped}).then(()=>{{
-                const b=document.getElementById("copy_btn_{key_suffix}");
-                b.innerText="✓ Panoya Kopyalandı!"; b.style.background="#ecfdf5";
-                b.style.borderColor="#16a34a"; b.style.color="#15803d";
-                setTimeout(()=>{{b.innerText="Metni Panoya Kopyala";b.style.background="linear-gradient(180deg,#ffffff 0%,#eff6ff 100%)";b.style.borderColor="#93c5fd";b.style.color="#1d4ed8";}},2000);
-            }})' style="width:100%;height:36px;border-radius:10px;border:1.5px solid #93c5fd;background:linear-gradient(180deg,#ffffff 0%,#eff6ff 100%);color:#1d4ed8;font-family:Inter,system-ui,sans-serif;font-size:12.5px;font-weight:700;cursor:pointer;box-shadow:0 2px 6px rgba(37,99,235,0.08);">
-                Metni Panoya Kopyala
+        <div style="margin:0;padding:0;background:transparent;">
+            <button id="copy_btn_{key_suffix}" type="button" style="width:100%;height:36px;border-radius:10px;border:1.5px solid {btn_border};background:{btn_bg};color:{btn_color};font-family:Inter,system-ui,-apple-system,sans-serif;font-size:12.5px;font-weight:700;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:6px;box-sizing:border-box;">
+                📋 Kopyala
             </button>
-        </div>""", height=42)
+        </div>
+        <script>
+        (function(){{
+            const btn = document.getElementById("copy_btn_{key_suffix}");
+            if (!btn) return;
+            const payload = {escaped};
+            function markSuccess() {{
+                btn.innerText = "✓ Panoya Kopyalandı";
+                btn.style.background = "{ok_bg}";
+                btn.style.borderColor = "{ok_border}";
+                btn.style.color = "{ok_color}";
+                setTimeout(function() {{
+                    btn.innerText = "📋 Kopyala";
+                    btn.style.background = "{btn_bg}";
+                    btn.style.borderColor = "{btn_border}";
+                    btn.style.color = "{btn_color}";
+                }}, 2200);
+            }}
+            function fallbackCopy(txt) {{
+                const ta = document.createElement("textarea");
+                ta.value = txt;
+                ta.setAttribute("readonly", "");
+                ta.style.position = "fixed";
+                ta.style.left = "-9999px";
+                document.body.appendChild(ta);
+                ta.select();
+                ta.setSelectionRange(0, txt.length);
+                try {{ document.execCommand("copy"); markSuccess(); }} catch (e) {{}}
+                document.body.removeChild(ta);
+            }}
+            btn.addEventListener("click", function() {{
+                if (navigator.clipboard && navigator.clipboard.writeText) {{
+                    navigator.clipboard.writeText(payload).then(markSuccess).catch(function() {{
+                        fallbackCopy(payload);
+                    }});
+                }} else {{
+                    fallbackCopy(payload);
+                }}
+            }});
+        }})();
+        </script>""", height=40)
+
+
+def _sync_draft_ta_to_store(cid: int, ta_widget_key: str):
+    """Kullanıcının metin editöründe yaptığı manuel değişiklikleri kalıcı session_state deposuna yazar."""
+    store = st.session_state.setdefault("k360_draft_store", {})
+    if cid in store and ta_widget_key in st.session_state:
+        new_txt = str(st.session_state[ta_widget_key] or "")
+        store[cid]["text"] = new_txt
+        st.session_state[f"draft_editor_text_{cid}"] = new_txt
+
+
+def _queue_draft_action(action_type: str, cid: int, **kwargs):
+    """Buton tıklamalarını tek geçişte işlemek için aksiyon kuyruğuna kaydeder (ekstra rerun gerektirmez)."""
+    payload = {"type": action_type, "cid": int(cid)}
+    payload.update(kwargs)
+    st.session_state["_k360_pending_draft_action"] = payload
 
 
 def render_chat():
@@ -498,7 +633,7 @@ def render_chat():
                 if ollama_info["available"] and st.session_state.use_ollama_ai:
                     eng_lbl = ollama_info["active_engine"]
                     mdl_lbl = (st.session_state.get("selected_ollama_model") if eng_lbl == "Ollama" else ollama_info["active_model"]) or ollama_info["active_model"]
-                    status_pill = f'<span class="k360-ai-status-pill ready"><span class="k360-ai-status-dot"></span>{eng_lbl}: {mdl_lbl}</span>'
+                    status_pill = f'<span class="k360-ai-status-pill ready"><span class="k360-ai-status-dot"></span>{escape(str(eng_lbl))}: {escape(str(mdl_lbl))}</span>'
                 else:
                     status_pill = '<span class="k360-ai-status-pill fallback"><span class="k360-ai-status-dot"></span>Yerleşik NLP (AI Ayarlarından Model Seçin)</span>'
 
@@ -610,7 +745,7 @@ def render_chat():
                 c_prompt = None
                 if qa_open:
                     with st.container(key="qa_commands_panel"):
-                        st.markdown("<div style='font-size:12px;font-weight:800;color:#0b2447;margin-bottom:6px;'>Hızlı Analiz &amp; Müşteri Yanıt Komutları</div>", unsafe_allow_html=True)
+                        st.markdown("<div class='k360-qa-hdr'>Hızlı Analiz &amp; Müşteri Yanıt Komutları</div>", unsafe_allow_html=True)
                         r1c1, r1c2 = st.columns(2)
                         if r1c1.button("En Çok Şikâyet", key="qa_1"): c_prompt = "Bu ay en çok hangi ürün için şikâyet aldık?"
                         if r1c2.button("En Sık Hatalar", key="qa_2"): c_prompt = "En sık karşılaşılan hata nedenlerini analiz et."
@@ -667,7 +802,7 @@ def render_chat():
                     save_chat_message(username, "assistant", reply)
                     st.rerun()
 
-            # --- SEKME 2: MÜŞTERİ GERİ DÖNÜŞÜ OLUŞTUR (SADECE BU SEKME SEÇİLİNCE ÇALIŞIR) ---
+            # --- SEKME 2: MÜŞTERİ GERİ DÖNÜŞÜ OLUŞTUR (KALICI SESSION_STATE VE DOĞRUDAN EDİTÖR) ---
             elif active_tab == "draft":
                 ok_auth, auth_msg = is_user_authorized(user)
                 if not ok_auth:
@@ -688,73 +823,334 @@ def render_chat():
                 if default_cid not in id_list:
                     default_cid = int(active_detail_id) if (active_detail_id and int(active_detail_id) in id_list) else id_list[0]
 
-                selected_cid = st.selectbox("Şikâyet Kaydı (Detay sayfasından otomatik seçilir):", options=id_list, index=id_list.index(default_cid), format_func=lambda x: label_map.get(x, str(x)), key="draft_cid_selectbox")
-                st.session_state["draft_selected_cid"] = int(selected_cid)
-                current_item = get_complaint(int(selected_cid))
+                selected_cid = st.selectbox(
+                    "Şikâyet Kaydı (Detay sayfasından otomatik seçilir):",
+                    options=id_list,
+                    index=id_list.index(default_cid),
+                    format_func=lambda x: label_map.get(x, str(x)),
+                    key="draft_cid_selectbox",
+                )
+                cid = int(selected_cid)
+                st.session_state["draft_selected_cid"] = cid
+                current_item = get_complaint(cid)
+                if not current_item:
+                    st.warning("Seçilen şikâyet kaydı okunamadı.")
+                    return
                 ctx_preview = inspect_complaint_context(current_item)
 
                 st.markdown(
                     f'<div class="k360-ai-ctx-strip">'
-                    f'<span><strong>Müşteri:</strong> {ctx_preview["customer"]}</span>'
-                    f'<span><strong>Durum:</strong> <span class="k360-ai-ctx-tag">{ctx_preview["status"]}</span></span>'
-                    f'<span><strong>Öncelik:</strong> <span class="k360-ai-ctx-tag">{ctx_preview["priority"]}</span></span>'
-                    f'<span><strong>Önerilen Tür:</strong> {ctx_preview["auto_purpose"][:32]}...</span>'
+                    f'<span><strong>Müşteri:</strong> {escape(str(ctx_preview["customer"]))}</span>'
+                    f'<span><strong>Durum:</strong> <span class="k360-ai-ctx-tag">{escape(str(ctx_preview["status"]))}</span></span>'
+                    f'<span><strong>Öncelik:</strong> <span class="k360-ai-ctx-tag">{escape(str(ctx_preview["priority"]))}</span></span>'
+                    f'<span><strong>Önerilen Tür:</strong> {escape(str(ctx_preview["auto_purpose"])[:34])}...</span>'
                     f'</div>',
                     unsafe_allow_html=True,
                 )
 
-                purpose_sel = st.selectbox("Geri Dönüş Amacı:", RESPONSE_PURPOSES, index=RESPONSE_PURPOSES.index(st.session_state.get("draft_purpose", RESPONSE_PURPOSES[0])) if st.session_state.get("draft_purpose") in RESPONSE_PURPOSES else 0, key="ui_draft_purpose")
-                col_ch, col_tn, col_ln = st.columns(3)
-                channel_sel = col_ch.selectbox("Kanal:", CHANNELS, key="ui_draft_channel")
-                tone_sel = col_tn.selectbox("Üslup:", TONES, key="ui_draft_tone")
-                length_sel = col_ln.selectbox("Uzunluk:", LENGTHS, index=1, key="ui_draft_length")
-                extra_inst = st.text_input("Ek Talimat (İsteğe bağlı):", placeholder="Örn: Cihazın kargo kodu istensin, iade sözü verilmesin...", key="ui_draft_extra")
+                # Kalıcı (widget'tan bağımsız) parametre ve metin deposu
+                ui_prefs = st.session_state.setdefault(
+                    "k360_draft_ui_prefs",
+                    {
+                        "purpose": RESPONSE_PURPOSES[0],
+                        "channel": CHANNELS[0],
+                        "tone": TONES[0],
+                        "length_opt": "Standart",
+                        "extra_inst": "",
+                    },
+                )
+                if st.session_state.get("draft_purpose") in RESPONSE_PURPOSES:
+                    ui_prefs["purpose"] = st.session_state.pop("draft_purpose")
+                if st.session_state.get("draft_channel") in CHANNELS:
+                    ui_prefs["channel"] = st.session_state.pop("draft_channel")
+                if st.session_state.get("draft_tone") in TONES:
+                    ui_prefs["tone"] = st.session_state.pop("draft_tone")
+                if st.session_state.get("draft_length") in LENGTHS:
+                    ui_prefs["length_opt"] = st.session_state.pop("draft_length")
 
-                editor_key, meta_key = f"draft_editor_text_{selected_cid}", f"draft_last_meta_{selected_cid}"
-                if editor_key not in st.session_state:
-                    init_res = generate_customer_response_draft(current_item, purpose_sel, channel_sel, tone_sel, length_sel, extra_inst)
-                    st.session_state[editor_key], st.session_state[meta_key] = init_res["draft_text"], init_res
+                p_idx = RESPONSE_PURPOSES.index(ui_prefs["purpose"]) if ui_prefs["purpose"] in RESPONSE_PURPOSES else 0
+                ch_idx = CHANNELS.index(ui_prefs["channel"]) if ui_prefs["channel"] in CHANNELS else 0
+                tn_idx = TONES.index(ui_prefs["tone"]) if ui_prefs["tone"] in TONES else 0
+                ln_idx = LENGTHS.index(ui_prefs["length_opt"]) if ui_prefs["length_opt"] in LENGTHS else 1
+
+                purpose_sel = st.selectbox("Geri Dönüş Amacı:", RESPONSE_PURPOSES, index=p_idx, key="ui_draft_purpose")
+                col_ch, col_tn, col_ln = st.columns(3)
+                channel_sel = col_ch.selectbox("Kanal:", CHANNELS, index=ch_idx, key="ui_draft_channel")
+                tone_sel = col_tn.selectbox("Üslup:", TONES, index=tn_idx, key="ui_draft_tone")
+                length_sel = col_ln.selectbox("Uzunluk:", LENGTHS, index=ln_idx, key="ui_draft_length")
+                extra_inst = st.text_input(
+                    "Ek Talimat (İsteğe bağlı):",
+                    value=ui_prefs.get("extra_inst", ""),
+                    placeholder="Örn: Cihazın kargo kodu istensin, iade sözü verilmesin...",
+                    key="ui_draft_extra",
+                )
+                ui_prefs.update({
+                    "purpose": purpose_sel,
+                    "channel": channel_sel,
+                    "tone": tone_sel,
+                    "length_opt": length_sel,
+                    "extra_inst": extra_inst,
+                })
 
                 b1, b2, b3, b4, b5 = st.columns(5)
-                trigger_regen = None
-                if b1.button("Oluştur", key="btn_gen_main"): trigger_regen = (purpose_sel, channel_sel, tone_sel, length_sel, False)
-                if b2.button("Daha Kısa", key="btn_gen_short"): trigger_regen = (purpose_sel, channel_sel, "Kısa ve Net", "Kısa", False)
-                if b3.button("Empatik", key="btn_gen_emp"): trigger_regen = (purpose_sel, channel_sel, "Empatik", length_sel, False)
-                if b4.button("Teknik", key="btn_gen_tech"): trigger_regen = (purpose_sel, channel_sel, "Teknik", "Detaylı", False)
-                if b5.button("AI ile Yaz", key="btn_gen_llm", type="primary"): trigger_regen = (purpose_sel, channel_sel, tone_sel, length_sel, True)
+                b1.button(
+                    "Oluştur",
+                    key="btn_gen_main",
+                    use_container_width=True,
+                    on_click=_queue_draft_action,
+                    args=("generate", cid),
+                    kwargs={"purpose": purpose_sel, "channel": channel_sel, "tone": tone_sel, "length_opt": length_sel, "extra_inst": extra_inst, "use_llm": False},
+                )
+                b2.button(
+                    "Daha Kısa",
+                    key="btn_gen_short",
+                    use_container_width=True,
+                    on_click=_queue_draft_action,
+                    args=("generate", cid),
+                    kwargs={"purpose": purpose_sel, "channel": channel_sel, "tone": "Kısa ve Net", "length_opt": "Kısa", "extra_inst": extra_inst, "use_llm": False},
+                )
+                b3.button(
+                    "Empatik",
+                    key="btn_gen_emp",
+                    use_container_width=True,
+                    on_click=_queue_draft_action,
+                    args=("generate", cid),
+                    kwargs={"purpose": purpose_sel, "channel": channel_sel, "tone": "Empatik", "length_opt": length_sel, "extra_inst": extra_inst, "use_llm": False},
+                )
+                b4.button(
+                    "Teknik",
+                    key="btn_gen_tech",
+                    use_container_width=True,
+                    on_click=_queue_draft_action,
+                    args=("generate", cid),
+                    kwargs={"purpose": purpose_sel, "channel": channel_sel, "tone": "Teknik", "length_opt": "Detaylı", "extra_inst": extra_inst, "use_llm": False},
+                )
+                b5.button(
+                    "AI ile Yaz",
+                    key="btn_gen_llm",
+                    type="primary",
+                    use_container_width=True,
+                    on_click=_queue_draft_action,
+                    args=("generate", cid),
+                    kwargs={"purpose": purpose_sel, "channel": channel_sel, "tone": tone_sel, "length_opt": length_sel, "extra_inst": extra_inst, "use_llm": True},
+                )
 
-                if trigger_regen:
-                    p_arg, ch_arg, tn_arg, ln_arg, llm_flag = trigger_regen
-                    new_res = generate_customer_response_draft(current_item, p_arg, ch_arg, tn_arg, ln_arg, extra_inst, use_llm=llm_flag)
-                    st.session_state[editor_key], st.session_state[meta_key] = new_res["draft_text"], new_res
-                    st.rerun()
+                draft_store = st.session_state.setdefault("k360_draft_store", {})
 
-                last_meta = st.session_state.get(meta_key) or generate_customer_response_draft(current_item)
-                for w in last_meta.get("guardrail_warnings", []):
+                # Kuyruktaki oluşturma / yeniden oluşturma / taslak yükleme / düzenleme işlemlerini tek geçişte uygula
+                pending_act = st.session_state.pop("_k360_pending_draft_action", None)
+                if pending_act and int(pending_act.get("cid", -1)) == cid:
+                    act_type = pending_act.get("type")
+                    prev_entry = draft_store.get(cid) or {}
+                    next_ver = int(prev_entry.get("ver", 0)) + 1
+
+                    if act_type in ("generate", "regenerate"):
+                        if act_type == "regenerate" and prev_entry:
+                            p_arg = prev_entry.get("purpose_param", purpose_sel)
+                            ch_arg = prev_entry.get("channel", channel_sel)
+                            tn_arg = prev_entry.get("tone", tone_sel)
+                            ln_arg = prev_entry.get("length_opt", length_sel)
+                            ex_arg = prev_entry.get("extra_inst", extra_inst)
+                            llm_flag = bool(prev_entry.get("use_llm", False))
+                        else:
+                            p_arg = pending_act.get("purpose", purpose_sel)
+                            ch_arg = pending_act.get("channel", channel_sel)
+                            tn_arg = pending_act.get("tone", tone_sel)
+                            ln_arg = pending_act.get("length_opt", length_sel)
+                            ex_arg = pending_act.get("extra_inst", extra_inst)
+                            llm_flag = bool(pending_act.get("use_llm", False))
+
+                        if llm_flag:
+                            with st.spinner("Yapay zekâ müşteri geri dönüş metnini hazırlıyor..."):
+                                new_res = generate_customer_response_draft(
+                                    current_item, p_arg, ch_arg, tn_arg, ln_arg, ex_arg, use_llm=True
+                                )
+                        else:
+                            new_res = generate_customer_response_draft(
+                                current_item, p_arg, ch_arg, tn_arg, ln_arg, ex_arg, use_llm=False
+                            )
+
+                        draft_store[cid] = {
+                            "text": str(new_res.get("draft_text") or "").strip(),
+                            "subject": new_res.get("subject", ""),
+                            "resolved_purpose": new_res.get("resolved_purpose", p_arg),
+                            "purpose_param": p_arg,
+                            "channel": new_res.get("channel", ch_arg),
+                            "tone": new_res.get("tone", tn_arg),
+                            "length_opt": new_res.get("length_opt", ln_arg),
+                            "extra_inst": ex_arg,
+                            "use_llm": llm_flag,
+                            "llm_used": bool(new_res.get("llm_used", False)),
+                            "llm_error": new_res.get("llm_error", ""),
+                            "guardrail_warnings": new_res.get("guardrail_warnings", []),
+                            "ver": next_ver,
+                            "expanded_edit": bool(prev_entry.get("expanded_edit", False)),
+                        }
+                        st.session_state[f"draft_editor_text_{cid}"] = draft_store[cid]["text"]
+                        st.session_state[f"draft_last_meta_{cid}"] = new_res
+
+                    elif act_type == "toggle_edit":
+                        if cid in draft_store:
+                            draft_store[cid]["expanded_edit"] = not bool(draft_store[cid].get("expanded_edit", False))
+
+                    elif act_type == "load_saved":
+                        loaded_txt = str(pending_act.get("draft_text") or "").strip()
+                        if loaded_txt:
+                            draft_store[cid] = {
+                                **prev_entry,
+                                "text": loaded_txt,
+                                "channel": pending_act.get("channel", channel_sel),
+                                "tone": pending_act.get("tone", tone_sel),
+                                "length_opt": pending_act.get("length_opt", length_sel),
+                                "resolved_purpose": pending_act.get("purpose", purpose_sel),
+                                "ver": next_ver,
+                            }
+                            st.session_state[f"draft_editor_text_{cid}"] = loaded_txt
+
+                # İlk yüklemede veya boş kalma durumunda otomatik yanıt oluştur
+                if cid not in draft_store or not str(draft_store[cid].get("text") or "").strip():
+                    legacy_txt = str(st.session_state.get(f"draft_editor_text_{cid}") or "").strip()
+                    legacy_meta = st.session_state.get(f"draft_last_meta_{cid}")
+                    if legacy_txt and isinstance(legacy_meta, dict):
+                        draft_store[cid] = {
+                            "text": legacy_txt,
+                            "subject": legacy_meta.get("subject", ""),
+                            "resolved_purpose": legacy_meta.get("resolved_purpose", purpose_sel),
+                            "purpose_param": purpose_sel,
+                            "channel": legacy_meta.get("channel", channel_sel),
+                            "tone": legacy_meta.get("tone", tone_sel),
+                            "length_opt": legacy_meta.get("length_opt", length_sel),
+                            "extra_inst": extra_inst,
+                            "use_llm": bool(legacy_meta.get("llm_used", False)),
+                            "llm_used": bool(legacy_meta.get("llm_used", False)),
+                            "llm_error": legacy_meta.get("llm_error", ""),
+                            "guardrail_warnings": legacy_meta.get("guardrail_warnings", []),
+                            "ver": 1,
+                            "expanded_edit": False,
+                        }
+                    else:
+                        init_res = generate_customer_response_draft(
+                            current_item, purpose_sel, channel_sel, tone_sel, length_sel, extra_inst
+                        )
+                        draft_store[cid] = {
+                            "text": str(init_res.get("draft_text") or "").strip(),
+                            "subject": init_res.get("subject", ""),
+                            "resolved_purpose": init_res.get("resolved_purpose", purpose_sel),
+                            "purpose_param": purpose_sel,
+                            "channel": init_res.get("channel", channel_sel),
+                            "tone": init_res.get("tone", tone_sel),
+                            "length_opt": init_res.get("length_opt", length_sel),
+                            "extra_inst": extra_inst,
+                            "use_llm": False,
+                            "llm_used": False,
+                            "llm_error": "",
+                            "guardrail_warnings": init_res.get("guardrail_warnings", []),
+                            "ver": 1,
+                            "expanded_edit": False,
+                        }
+                        st.session_state[f"draft_editor_text_{cid}"] = draft_store[cid]["text"]
+                        st.session_state[f"draft_last_meta_{cid}"] = init_res
+
+                entry = draft_store[cid]
+                ta_ver = int(entry.get("ver", 1))
+                ta_widget_key = f"k360_draft_ta_{cid}_{ta_ver}"
+                is_expanded_edit = bool(entry.get("expanded_edit", False))
+                ta_height = (430 if is_fs else 370) if is_expanded_edit else (360 if is_fs else 265)
+                src_badge_txt = "✨ AI Motoru ile Yazıldı" if entry.get("llm_used") else "⚡ Kurumsal Şablon & NLP"
+
+                # --- OLUŞTURULAN MÜŞTERİ YANITI (DOĞRUDAN GÖRÜNÜR PROFESYONEL İLETİŞİM EDİTÖRÜ) ---
+                with st.container(key="k360_draft_editor_card"):
+                    char_cnt = len(entry.get("text") or "")
+                    st.markdown(
+                        f'<div class="k360-draft-hdr">'
+                        f'<div class="k360-draft-hdr-title">✉️ Oluşturulan Müşteri Yanıtı</div>'
+                        f'<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">'
+                        f'<span class="k360-draft-chip">{src_badge_txt}</span>'
+                        f'<span class="k360-draft-chip">{char_cnt} karakter</span>'
+                        f'</div></div>',
+                        unsafe_allow_html=True,
+                    )
+                    if entry.get("subject") and entry.get("channel") == "E-posta":
+                        st.markdown(
+                            f'<div class="k360-draft-subj-bar"><strong>E-posta Konusu:</strong> {escape(str(entry["subject"]))}</div>',
+                            unsafe_allow_html=True,
+                        )
+                    if entry.get("use_llm") and not entry.get("llm_used") and entry.get("llm_error"):
+                        st.caption(f"ℹ️ {entry['llm_error']}")
+
+                    edited_text = st.text_area(
+                        "Müşteri İletişim Metni Editörü (Doğrudan düzenleyebilirsiniz):",
+                        value=entry["text"],
+                        height=ta_height,
+                        key=ta_widget_key,
+                        on_change=_sync_draft_ta_to_store,
+                        args=(cid, ta_widget_key),
+                    )
+                    # Güncel metni senkron tut
+                    if edited_text != entry["text"]:
+                        entry["text"] = edited_text
+                        st.session_state[f"draft_editor_text_{cid}"] = edited_text
+
+                    act_c1, act_c2, act_c3, act_c4 = st.columns([0.95, 1.42, 0.93, 1.15], gap="small")
+                    with act_c1:
+                        render_copy_button(edited_text, f"cid_{cid}_{ta_ver}")
+                    with act_c2:
+                        st.button(
+                            "🔄 Yeniden Oluştur",
+                            key=f"btn_regen_draft_{cid}",
+                            use_container_width=True,
+                            help="Aynı parametrelerle yeni müşteri yanıtı üretir",
+                            on_click=_queue_draft_action,
+                            args=("regenerate", cid),
+                        )
+                    with act_c3:
+                        edit_btn_lbl = "📐 Daralt" if is_expanded_edit else "✏️ Düzenle"
+                        st.button(
+                            edit_btn_lbl,
+                            key=f"btn_edit_expand_{cid}",
+                            use_container_width=True,
+                            help="Metin editörünü genişletir ve düzenleme alanını büyütür",
+                            on_click=_queue_draft_action,
+                            args=("toggle_edit", cid),
+                        )
+                    with act_c4:
+                        if st.button("💾 Kayda İşle", key="btn_save_draft_db", type="primary", use_container_width=True, help="Yanıtı bu şikâyet kaydının iletişim geçmişine taslak olarak kaydeder"):
+                            draft_id = save_draft_to_db(
+                                cid=cid,
+                                c_no=ctx_preview["complaint_no"],
+                                purpose=entry.get("resolved_purpose", purpose_sel),
+                                channel=entry.get("channel", channel_sel),
+                                tone=entry.get("tone", tone_sel),
+                                length_opt=entry.get("length_opt", length_sel),
+                                extra_inst=extra_inst,
+                                subject=entry.get("subject", ""),
+                                body_text=edited_text,
+                                source_summary={
+                                    "complaint_no": ctx_preview["complaint_no"],
+                                    "status": ctx_preview["status"],
+                                    "priority": ctx_preview["priority"],
+                                    "has_root_cause": ctx_preview["has_root_cause"],
+                                    "has_action_plan": ctx_preview["has_action_plan"],
+                                    "missing_fields": ctx_preview["missing_fields"],
+                                },
+                                username=username,
+                            )
+                            st.success(f"✅ Taslak #{draft_id} `{ctx_preview['complaint_no']}` şikâyet kaydına işlendi!")
+
+                    st.markdown(
+                        f'<div class="k360-draft-meta-bar">'
+                        f'<span>📡 <strong>İletişim Kanalı:</strong> {escape(str(entry.get("channel", channel_sel)))}</span>'
+                        f'<span>🎯 <strong>Seçilen Üslup:</strong> {escape(str(entry.get("tone", tone_sel)))} ({escape(str(entry.get("length_opt", length_sel)))})</span>'
+                        f'<span>🔖 <strong>İlgili Şikâyet No:</strong> {escape(str(ctx_preview["complaint_no"]))}</span>'
+                        f'</div>',
+                        unsafe_allow_html=True,
+                    )
+
+                for w in entry.get("guardrail_warnings", []):
                     st.warning(w)
                 if ctx_preview["missing_fields"]:
-                    q_text_info = f"\n\n❓ *{ctx_preview['clarifying_questions'][0]}*" if ctx_preview["clarifying_questions"] else ""
-                    st.info(f"🔍 **Eksik Kayıt Kontrolü:** `{', '.join(ctx_preview['missing_fields'])}` veritabanında bulunmadığı için **uydurulmamıştır**.{q_text_info}")
-
-                edited_text = st.text_area("Oluşturulan Müşteri Geri Dönüş Taslağı (Düzenlenebilir):", height=400 if is_fs else 290, key=editor_key)
-                act_c1, act_c2 = st.columns(2)
-                with act_c1:
-                    render_copy_button(edited_text, f"cid_{selected_cid}")
-                with act_c2:
-                    if st.button("Taslak Olarak Kaydet", key="btn_save_draft_db", type="primary", use_container_width=True):
-                        draft_id = save_draft_to_db(
-                            cid=int(selected_cid), c_no=ctx_preview["complaint_no"],
-                            purpose=last_meta.get("resolved_purpose", purpose_sel), channel=last_meta.get("channel", channel_sel),
-                            tone=last_meta.get("tone", tone_sel), length_opt=last_meta.get("length_opt", length_sel),
-                            extra_inst=extra_inst, subject=last_meta.get("subject", ""), body_text=edited_text,
-                            source_summary={
-                                "complaint_no": ctx_preview["complaint_no"], "status": ctx_preview["status"],
-                                "priority": ctx_preview["priority"], "has_root_cause": ctx_preview["has_root_cause"],
-                                "has_action_plan": ctx_preview["has_action_plan"], "missing_fields": ctx_preview["missing_fields"]
-                            },
-                            username=username
-                        )
-                        st.success(f"✅ Taslak #{draft_id} `{ctx_preview['complaint_no']}` kaydına işlendi!")
+                    q_text_info = f" — *{ctx_preview['clarifying_questions'][0]}*" if ctx_preview["clarifying_questions"] else ""
+                    st.info(f"🔍 **Eksik Kayıt Kontrolü:** `{', '.join(ctx_preview['missing_fields'])}` veritabanında bulunmadığı için metinde uydurulmamıştır.{q_text_info}")
 
                 with st.expander("Metnin Dayandığı Şikâyet Verileri & Kayıtlı Taslaklar"):
                     plan_preview_str = (ctx_preview["action_plan"][:140] + "...") if ctx_preview["action_plan"] else "Veritabanında kayıtlı değil"
@@ -769,15 +1165,25 @@ def render_chat():
                         f"- **Teknik Servis Planı:** `{plan_preview_str}`\n"
                         f"- **Önceki İletişim Sayısı:** `{ctx_preview['prev_contacts_count']}` kayıt | **Açık DÖF:** `{len(ctx_preview['open_actions'])}` adet"
                     )
-                    saved_list = get_saved_drafts(int(selected_cid))
+                    saved_list = get_saved_drafts(cid)
                     if saved_list:
                         st.divider()
                         st.markdown("**Bu Şikâyet İçin Kaydedilmiş Son Taslaklar:**")
                         for d_row in saved_list[:3]:
                             st.caption(f"• **#{d_row['id']}** ({d_row['created_at'][:16]}) - {d_row['purpose']} [{d_row['channel']} / {d_row['tone']}] - Kaydeden: `{d_row['created_by']}`")
-                            if st.button(f"Taslak #{d_row['id']} Metnini Editöre Yükle", key=f"load_dr_{d_row['id']}"):
-                                st.session_state[editor_key] = d_row["draft_text"]
-                                st.rerun()
+                            st.button(
+                                f"Taslak #{d_row['id']} Metnini Editöre Yükle",
+                                key=f"load_dr_{d_row['id']}",
+                                on_click=_queue_draft_action,
+                                args=("load_saved", cid),
+                                kwargs={
+                                    "draft_text": d_row["draft_text"],
+                                    "channel": d_row.get("channel", channel_sel),
+                                    "tone": d_row.get("tone", tone_sel),
+                                    "length_opt": d_row.get("length_opt", length_sel),
+                                    "purpose": d_row.get("purpose", purpose_sel),
+                                },
+                            )
 
                 with st.expander("Kurumsal İmza ve Standart İletişim Ayarları"):
                     curr_comp = get_company_settings()

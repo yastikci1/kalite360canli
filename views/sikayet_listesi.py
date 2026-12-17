@@ -13,6 +13,7 @@ from db import complaints, delete_complaints, get_complaints_cache_token
 from utils import _classify_validity_cached
 from services.ai_service import is_translation_enabled, ensure_translation_columns
 from model_registry import get_model_numbers, resolve_record_model
+from theme import is_dark_mode
 
 _TR_COLS_READY = False
 
@@ -104,8 +105,9 @@ def render():
         ensure_translation_columns()
         _TR_COLS_READY = True
 
+    srch_stroke = "#A8B5C5" if is_dark_mode() else "#3b5984"
     search_svg = _svg_data_uri(
-        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#3b5984' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round'>"
+        f"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='{srch_stroke}' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round'>"
         "<circle cx='11' cy='11' r='7'/><path d='m20 20-3.8-3.8'/></svg>"
     )
     excel_svg = _svg_data_uri(
@@ -618,8 +620,9 @@ def render():
             sel_count = len(current_selected)
 
             with act3:
+                sel_col = ("#FCA5A5" if is_dark_mode() else "#dc2626") if sel_count else ("#A8B5C5" if is_dark_mode() else "#64748b")
                 st.markdown(
-                    f'<div style="padding-top:8px;font-size:13.5px;font-weight:700;color:{"#dc2626" if sel_count else "#64748b"};">Seçilen Kayıt: {sel_count} adet</div>',
+                    f'<div style="padding-top:8px;font-size:13.5px;font-weight:700;color:{sel_col};">Seçilen Kayıt: {sel_count} adet</div>',
                     unsafe_allow_html=True,
                 )
             with act4:

@@ -1,5 +1,5 @@
 from failure_classifier import (classify_failure, annotate_failures, extract_root_cause, FAILURE_GROUPS, ALL_SUBTYPES, SUBTYPE_TO_GROUP, UNKNOWN_SUBTYPE, filter_failures, detect_failure_filter)
-import base64, io, os, re, sys, subprocess
+import base64, io, os, re, sys
 from html import escape
 from datetime import date
 import streamlit as st
@@ -16,7 +16,17 @@ from db import (
     update_action_status, format_tr_datetime, get_workflow, save_workflow,
     STATUSES, VALIDITIES, ACTION_TYPES, WORKFLOW_DEPARTMENTS,
 )
-from utils import mark_email_complaint_viewed, email_complaint_states, analyze_with_llm_json, classify_validity, _classify_validity_cached
+from utils import (
+    mark_email_complaint_viewed,
+    email_complaint_states,
+    analyze_with_llm_json,
+    classify_validity,
+    _classify_validity_cached,
+    register_turkish_pdf_fonts,
+    split_pdf_text_chunks,
+    sanitize_pdf_filename,
+    get_pdf_logger,
+)
 from nlp_engine import (
     get_semantic_cosine_scores,
     has_affirmative_match,
@@ -30,6 +40,7 @@ from services.ai_service import translate_and_cache_complaint
 from services.mail_service import load_local_env
 
 from model_registry import get_model_numbers, resolve_record_model
+from theme import is_dark_mode, apply_plotly_theme, get_nlp_badge_colors
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -275,40 +286,26 @@ def sync_complaint_priority(d: dict, preserve_priority: bool = False):
 @st.cache_data(ttl=300, show_spinner=False)
 def _build_fr66_pdf_cached(payload_items: tuple) -> bytes:
     form_data = dict(payload_items)
-    try: import reportlab
-    except ImportError: subprocess.check_call([sys.executable, "-m", "pip", "install", "reportlab"])
     from reportlab.lib.pagesizes import A4
     from reportlab.lib import colors
     from reportlab.lib.units import mm
     from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
     from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-    from reportlab.pdfbase import pdfmetrics
-    from reportlab.pdfbase.ttfonts import TTFont
 
-    font_reg, font_bold, font_it = "Helvetica", "Helvetica-Bold", "Helvetica-Oblique"
-    w_reg, w_bd, w_it = "C:/Windows/Fonts/arial.ttf", "C:/Windows/Fonts/arialbd.ttf", "C:/Windows/Fonts/ariali.ttf"
-    if os.path.exists(w_reg) and os.path.exists(w_bd):
-        try:
-            pdfmetrics.registerFont(TTFont("ArialTR", w_reg))
-            pdfmetrics.registerFont(TTFont("ArialTR-Bold", w_bd))
-            if os.path.exists(w_it):
-                pdfmetrics.registerFont(TTFont("ArialTR-Italic", w_it))
-                font_it = "ArialTR-Italic"
-            else:
-                font_it = "ArialTR"
-            pdfmetrics.registerFontFamily("ArialTR", normal="ArialTR", bold="ArialTR-Bold", italic=font_it, boldItalic="ArialTR-Bold")
-            font_reg, font_bold = "ArialTR", "ArialTR-Bold"
-        except Exception:
-            pass
+    font_reg, font_bold, font_it = register_turkish_pdf_fonts()
 
     buf = io.BytesIO()
     doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=11*mm, rightMargin=11*mm, topMargin=9*mm, bottomMargin=9*mm)
     styles = getSampleStyleSheet()
-    s_norm = ParagraphStyle("TRNorm", parent=styles["Normal"], fontName=font_reg, fontSize=8.3, leading=11.2, textColor=colors.HexColor("#0f172a"))
-    s_bold = ParagraphStyle("TRBold", parent=styles["Normal"], fontName=font_bold, fontSize=8.3, leading=11.2, textColor=colors.HexColor("#0f172a"))
+    s_norm = ParagraphStyle("TRNorm", parent=styles["Normal"], fontName=font_reg, fontSize=8.3, leading=11.2, textColor=colors.HexColor("#0f172a"), wordWrap="CJK")
+    s_bold = ParagraphStyle("TRBold", parent=styles["Normal"], fontName=font_bold, fontSize=8.3, leading=11.2, textColor=colors.HexColor("#0f172a"), wordWrap="CJK")
     s_sec = ParagraphStyle("TRSec", parent=styles["Normal"], fontName=font_bold, fontSize=8.8, leading=11.5, textColor=colors.HexColor("#1e293b"))
     s_title = ParagraphStyle("TRTitle", parent=styles["Normal"], fontName=font_bold, fontSize=11, leading=14, alignment=1, textColor=colors.HexColor("#0f172a"))
-    s_small = ParagraphStyle("TRSmall", parent=styles["Normal"], fontName=font_reg, fontSize=7.5, leading=10.2, textColor=colors.HexColor("#334155"))
+    s_small = ParagraphStyle("TRSmall", parent=styles["Normal"], fontName=font_reg, fontSize=7.5, leading=10.2, textColor=colors.HexColor("#334155"), wordWrap="CJK")
+
+    def fd(key, default="-"):
+        val = form_data.get(key, default)
+        return val if val is not None and str(val).strip() != "" else default
 
     def esc(val):
         s = str(val if val is not None and str(val).strip() != "" else "-")
@@ -334,7 +331,7 @@ def _build_fr66_pdf_cached(payload_items: tuple) -> bytes:
     hdr = Table([[
         PM("<b>KALİTE360</b><br/>Kalite Güvence ve Regülasyon", s_norm),
         PM("<b>MÜŞTERİ GERİ BİLDİRİM FORMU</b>", s_title),
-        PM(f"<b>Doküman No:</b> FR-66R(06)-TR<br/><b>Tarih:</b> {esc(form_data['report_date'])}", s_small)
+        PM(f"<b>Doküman No:</b> FR-66R(06)-TR<br/><b>Tarih:</b> {esc(fd('report_date'))}", s_small)
     ]], colWidths=[52*mm, 84*mm, 52*mm])
     hdr.setStyle(TableStyle([
         ("GRID",(0,0),(-1,-1),0.7,border_col),
@@ -346,9 +343,9 @@ def _build_fr66_pdf_cached(payload_items: tuple) -> bytes:
 
     t1 = Table([
         [PM("<b>1. MÜŞTERİ BİLGİLERİ</b>", s_sec), "", "", ""],
-        [PM("<b>Müşteri Adı :</b>", s_bold), P(form_data["customer_name"]), PM("<b>Müşteri Kodu :</b>", s_bold), P(form_data["customer_code"])],
-        [PM("<b>Geri Bildirimi İleten :</b>", s_bold), P(form_data["contact_person"]), PM("<b>E-mail :</b>", s_bold), P(form_data["email"])],
-        [PM("<b>Telefon No :</b>", s_bold), P(form_data["phone"]), PM("<b>Adres :</b>", s_bold), P(form_data["address"])]
+        [PM("<b>Müşteri Adı :</b>", s_bold), P(fd("customer_name")), PM("<b>Müşteri Kodu :</b>", s_bold), P(fd("customer_code"))],
+        [PM("<b>Geri Bildirimi İleten :</b>", s_bold), P(fd("contact_person")), PM("<b>E-mail :</b>", s_bold), P(fd("email"))],
+        [PM("<b>Telefon No :</b>", s_bold), P(fd("phone")), PM("<b>Adres :</b>", s_bold), P(fd("address"))]
     ], colWidths=[40*mm, 54*mm, 36*mm, 58*mm])
     t1.setStyle(TableStyle([
         ("SPAN",(0,0),(-1,0)), ("BACKGROUND",(0,0),(-1,0),sec_bg),
@@ -359,8 +356,8 @@ def _build_fr66_pdf_cached(payload_items: tuple) -> bytes:
 
     t2 = Table([
         [PM("<b>2. ÜRÜN BİLGİLERİ</b>", s_sec), "", "", ""],
-        [PM("<b>Ürün Kodu / Sınıfı :</b>", s_bold), P(form_data["product_code_class"]), PM("<b>Üretim Tarihi :</b>", s_bold), P(form_data["mfg_date"])],
-        [PM("<b>Ürün Lot / Seri No (MDR) :</b>", s_bold), P(form_data["lot_serial_no"]), "", ""]
+        [PM("<b>Ürün Kodu / Sınıfı :</b>", s_bold), P(fd("product_code_class")), PM("<b>Üretim Tarihi :</b>", s_bold), P(fd("mfg_date"))],
+        [PM("<b>Ürün Lot / Seri No (MDR) :</b>", s_bold), P(fd("lot_serial_no")), "", ""]
     ], colWidths=[40*mm, 54*mm, 36*mm, 58*mm])
     t2.setStyle(TableStyle([
         ("SPAN",(0,0),(-1,0)), ("SPAN",(1,2),(3,2)), ("BACKGROUND",(0,0),(-1,0),sec_bg),
@@ -369,23 +366,41 @@ def _build_fr66_pdf_cached(payload_items: tuple) -> bytes:
     ]))
     elements.extend([t2, Spacer(1, 2.2*mm)])
 
-    fb = form_data["feedback_channel"]
+    fb = fd("feedback_channel", "Yazılı")
     fb_line = f"{chk(fb=='Yazılı','Yazılı')} &nbsp;&nbsp;&nbsp;&nbsp;&nbsp; {chk(fb=='Sözlü','Sözlü')} &nbsp;&nbsp;&nbsp;&nbsp;&nbsp; {chk(fb=='Diğer','Diğer')}"
-    t3 = Table([
-        [PM("<b>3. GERİ BİLDİRİM TANIMI / PROBLEM AÇIKLAMASI</b>", s_sec), ""],
-        [P(form_data["problem_definition"]), ""],
-        [PM("<i>Geri Bildirim Numarası Regülasyon ve Kalite Güvence Departmanı tarafından atanacaktır.</i>", s_small), LBL("Geri Bildirim No (MŞ):", form_data["ms_no"])],
+    prob_chunks = split_pdf_text_chunks(fd("problem_definition"), max_chars=1200)
+    t3_rows = [[PM("<b>3. GERİ BİLDİRİM TANIMI / PROBLEM AÇIKLAMASI</b>", s_sec), ""]]
+    for pch in prob_chunks:
+        t3_rows.append([P(pch), ""])
+    meta_r_start = len(t3_rows)
+    t3_rows.extend([
+        [PM("<i>Geri Bildirim Numarası Regülasyon ve Kalite Güvence Departmanı tarafından atanacaktır.</i>", s_small), LBL("Geri Bildirim No (MŞ):", fd("ms_no"))],
         [PM(f"<b>Geri Bildirim Şekli:</b> &nbsp;&nbsp; {fb_line}", s_norm), ""],
-        [LBL("Geri Bildirim Alınma Tarihi:", form_data["received_date"]), LBL("Geri Bildirimi Alan Personel:", form_data["received_by"])]
-    ], colWidths=[94*mm, 94*mm])
-    t3.setStyle(TableStyle([
-        ("SPAN",(0,0),(1,0)), ("SPAN",(0,1),(1,1)), ("SPAN",(0,3),(1,3)),
-        ("BACKGROUND",(0,0),(1,0),sec_bg), ("BACKGROUND",(0,2),(1,4),lbl_bg),
-        ("GRID",(0,0),(-1,-1),0.6,border_col), ("VALIGN",(0,0),(-1,-1),"MIDDLE"), ("PADDING",(0,0),(-1,-1),4)
-    ]))
+        [LBL("Geri Bildirim Alınma Tarihi:", fd("received_date")), LBL("Geri Bildirimi Alan Personel:", fd("received_by"))],
+    ])
+    t3_style = [
+        ("SPAN", (0, 0), (1, 0)),
+        ("SPAN", (0, meta_r_start + 1), (1, meta_r_start + 1)),
+        ("BACKGROUND", (0, 0), (1, 0), sec_bg),
+        ("BACKGROUND", (0, meta_r_start), (1, meta_r_start + 2), lbl_bg),
+        ("BOX", (0, 0), (-1, -1), 0.6, border_col),
+        ("LINEBELOW", (0, 0), (-1, 0), 0.6, border_col),
+        ("LINEBELOW", (0, meta_r_start - 1), (-1, meta_r_start - 1), 0.6, border_col),
+        ("GRID", (0, meta_r_start), (-1, -1), 0.6, border_col),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("PADDING", (0, 0), (-1, -1), 4),
+    ]
+    for r_i in range(1, meta_r_start):
+        t3_style.append(("SPAN", (0, r_i), (1, r_i)))
+        if r_i < meta_r_start - 1:
+            t3_style.append(("BOTTOMPADDING", (0, r_i), (1, r_i), 1.5))
+        if r_i > 1:
+            t3_style.append(("TOPPADDING", (0, r_i), (1, r_i), 1.5))
+    t3 = Table(t3_rows, colWidths=[94*mm, 94*mm], repeatRows=1)
+    t3.setStyle(TableStyle(t3_style))
     elements.extend([t3, Spacer(1, 2.2*mm)])
 
-    ev = form_data["event_type_tr"]
+    ev = fd("event_type_tr", "Arıza")
     t4 = Table([
         [PM("<b>4. OLAY TÜRÜ</b>", s_sec), "", "", ""],
         [PM(chk(ev=="Ölüm","Ölüm"), s_norm), PM(chk(ev=="Yaralanma","Yaralanma"), s_norm), PM(chk(ev=="Arıza","Arıza"), s_norm), PM(chk(ev=="Diğer","Diğer"), s_norm)]
@@ -396,67 +411,135 @@ def _build_fr66_pdf_cached(payload_items: tuple) -> bytes:
     ]))
     elements.extend([t4, Spacer(1, 2.2*mm)])
 
-    mdr_ok = (form_data["mdr_required"] == "Evet")
-    t5 = Table([
+    mdr_ok = (fd("mdr_required") == "Evet")
+    mdr_chunks = split_pdf_text_chunks(fd("mdr_explanation"), max_chars=1200)
+    t5_rows = [
         [PM("<b>5. RAPORLAMA (MDR) KARARI</b>", s_sec), "", ""],
         [PM("21 CFR 803 / 2017/745/EU uyarınca kullanıcının/hastanın ciddi yaralanmasına veya ölümüne sebep olma potansiyeline sahip olaylar için <b>MDR raporlama gerekliliklerine uygun mu?</b>", s_small), "", ""],
-        [PM(f"{chk(mdr_ok,'Evet')} &nbsp;&nbsp;&nbsp;&nbsp; {chk(not mdr_ok,'Hayır')}", s_norm), LBL("Raporlama Ülkesi:", form_data["mdr_country"]), LBL("Atanan Numara:", form_data["mdr_number"])],
-        [LBL("MDR Karar Açıklaması:", form_data["mdr_explanation"]), "", ""],
-        [LBL("Değerlendiren Ad Soyad / Tarih:", form_data["mdr_person_date"]), "", ""]
-    ], colWidths=[54*mm, 68*mm, 66*mm])
-    t5.setStyle(TableStyle([
-        ("SPAN",(0,0),(2,0)), ("SPAN",(0,1),(2,1)), ("SPAN",(0,3),(2,3)), ("SPAN",(0,4),(2,4)),
-        ("BACKGROUND",(0,0),(2,0),sec_bg), ("BACKGROUND",(0,2),(2,2),lbl_bg),
-        ("GRID",(0,0),(-1,-1),0.6,border_col), ("VALIGN",(0,0),(-1,-1),"MIDDLE"), ("PADDING",(0,0),(-1,-1),3.5)
-    ]))
+        [PM(f"{chk(mdr_ok,'Evet')} &nbsp;&nbsp;&nbsp;&nbsp; {chk(not mdr_ok,'Hayır')}", s_norm), LBL("Raporlama Ülkesi:", fd("mdr_country")), LBL("Atanan Numara:", fd("mdr_number"))],
+    ]
+    mdr_r_start = len(t5_rows)
+    for m_idx, m_ch in enumerate(mdr_chunks):
+        cell_p = LBL("MDR Karar Açıklaması:", m_ch) if m_idx == 0 else P(m_ch)
+        t5_rows.append([cell_p, "", ""])
+    mdr_r_end = len(t5_rows) - 1
+    t5_rows.append([LBL("Değerlendiren Ad Soyad / Tarih:", fd("mdr_person_date")), "", ""])
+    t5_style = [
+        ("SPAN", (0, 0), (2, 0)),
+        ("SPAN", (0, 1), (2, 1)),
+        ("SPAN", (0, mdr_r_end + 1), (2, mdr_r_end + 1)),
+        ("BACKGROUND", (0, 0), (2, 0), sec_bg),
+        ("BACKGROUND", (0, 2), (2, 2), lbl_bg),
+        ("BOX", (0, 0), (-1, -1), 0.6, border_col),
+        ("GRID", (0, 0), (-1, 2), 0.6, border_col),
+        ("LINEABOVE", (0, mdr_r_end + 1), (-1, mdr_r_end + 1), 0.6, border_col),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("PADDING", (0, 0), (-1, -1), 3.5),
+    ]
+    for r_i in range(mdr_r_start, mdr_r_end + 1):
+        t5_style.append(("SPAN", (0, r_i), (2, r_i)))
+    t5 = Table(t5_rows, colWidths=[54*mm, 68*mm, 66*mm], repeatRows=1)
+    t5.setStyle(TableStyle(t5_style))
     elements.extend([t5, Spacer(1, 2.2*mm)])
 
-    sim_ok = (form_data["has_similar"] == "Evet")
-    t6 = Table([
+    sim_ok = (fd("has_similar") == "Evet")
+    eval_chunks = split_pdf_text_chunks(fd("initial_eval"), max_chars=1200)
+    inv_chunks = split_pdf_text_chunks(fd("problem_investigation"), max_chars=1200)
+    t6_rows = [
         [PM("<b>6. ŞİKÂYETİN SORUŞTURULMASI</b>", s_sec), ""],
-        [PM(f"<b>Daha önce benzer şikâyet alındı mı?</b> &nbsp;&nbsp; {chk(sim_ok,'Evet')} &nbsp;&nbsp; {chk(not sim_ok,'Hayır')}", s_norm), LBL("Evet ise MŞ No:", form_data["similar_ms_no"])],
-        [PM(f"<b>İlk Değerlendirme (Üretici / Teknik Servis Bulgusu):</b><br/>{esc(form_data['initial_eval'])}", s_small), ""],
-        [PM(f"<b>Problem Başlığı:</b> {esc(form_data['problem_title'])}<br/><b>Problem Açıklaması (Kök Neden ve Öncelik Analizi):</b><br/>{esc(form_data['problem_investigation'])}", s_norm), ""],
-        [LBL("Sorumlu (Ad Soyad - İmza):", form_data["investigator"]), LBL("Soruşturma Tarihi:", form_data["investigation_date"])]
-    ], colWidths=[94*mm, 94*mm], repeatRows=1)
-    t6.setStyle(TableStyle([
-        ("SPAN",(0,0),(1,0)), ("SPAN",(0,2),(1,2)), ("SPAN",(0,3),(1,3)),
-        ("BACKGROUND",(0,0),(1,0),sec_bg), ("BACKGROUND",(0,4),(1,4),lbl_bg),
-        ("GRID",(0,0),(-1,-1),0.6,border_col), ("VALIGN",(0,0),(-1,-1),"TOP"), ("PADDING",(0,0),(-1,-1),3.5)
-    ]))
+        [PM(f"<b>Daha önce benzer şikâyet alındı mı?</b> &nbsp;&nbsp; {chk(sim_ok,'Evet')} &nbsp;&nbsp; {chk(not sim_ok,'Hayır')}", s_norm), LBL("Evet ise MŞ No:", fd("similar_ms_no"))],
+    ]
+    ev_r_start = len(t6_rows)
+    for e_idx, e_ch in enumerate(eval_chunks):
+        p_ev = PM(f"<b>İlk Değerlendirme (Üretici / Teknik Servis Bulgusu):</b><br/>{esc(e_ch)}", s_small) if e_idx == 0 else P(e_ch, s_small)
+        t6_rows.append([p_ev, ""])
+    ev_r_end = len(t6_rows) - 1
+
+    inv_r_start = len(t6_rows)
+    for i_idx, i_ch in enumerate(inv_chunks):
+        p_inv = PM(f"<b>Problem Başlığı:</b> {esc(fd('problem_title'))}<br/><b>Problem Açıklaması (Kök Neden ve Öncelik Analizi):</b><br/>{esc(i_ch)}", s_norm) if i_idx == 0 else P(i_ch, s_norm)
+        t6_rows.append([p_inv, ""])
+    inv_r_end = len(t6_rows) - 1
+    t6_rows.append([LBL("Sorumlu (Ad Soyad - İmza):", fd("investigator")), LBL("Soruşturma Tarihi:", fd("investigation_date"))])
+    foot_r6 = len(t6_rows) - 1
+
+    t6_style = [
+        ("SPAN", (0, 0), (1, 0)),
+        ("BACKGROUND", (0, 0), (1, 0), sec_bg),
+        ("BACKGROUND", (0, foot_r6), (1, foot_r6), lbl_bg),
+        ("BOX", (0, 0), (-1, -1), 0.6, border_col),
+        ("GRID", (0, 0), (-1, 1), 0.6, border_col),
+        ("LINEBELOW", (0, ev_r_end), (-1, ev_r_end), 0.6, border_col),
+        ("GRID", (0, foot_r6), (-1, foot_r6), 0.6, border_col),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("PADDING", (0, 0), (-1, -1), 3.5),
+    ]
+    for r_i in range(ev_r_start, inv_r_end + 1):
+        t6_style.append(("SPAN", (0, r_i), (1, r_i)))
+    t6 = Table(t6_rows, colWidths=[94*mm, 94*mm], repeatRows=1)
+    t6.setStyle(TableStyle(t6_style))
     elements.extend([t6, Spacer(1, 2.2*mm)])
 
-    prev_dof, req_dof = (form_data["prev_dof_opened"] == "Evet"), (form_data["dof_required"] == "Evet")
-    t7 = Table([
-        [PM("<b>7. AKSİYON BELİRLEME ve KARAR</b>", s_sec), ""],
-        [PM(f"<b>Faaliyet / Alınan Mühendislik Aksiyonu:</b><br/>{esc(form_data['action_activity'])}", s_norm), ""],
-        [PM(f"<b>Benzer şikâyet için önceki DÖF açıldı mı?</b> &nbsp;&nbsp; {chk(prev_dof,'Evet')} &nbsp;&nbsp; {chk(not prev_dof,'Hayır')}", s_norm), LBL("Önceki DÖF No:", form_data["prev_dof_no"])],
-        [PM(f"<b>Yeni DÖF açılması gerekli mi?</b> &nbsp;&nbsp; {chk(req_dof,'Evet')} &nbsp;&nbsp; {chk(not req_dof,'Hayır')}", s_norm), LBL("Yeni DÖF No:", form_data["new_dof_no"])],
-        [LBL("Hayır ise açıklaması:", form_data["dof_no_reason"]), ""],
-        [LBL("Onaylayan (Ad Soyad - İmza):", form_data["approver"]), LBL("Onay Tarihi:", form_data["approval_date"])]
-    ], colWidths=[112*mm, 76*mm])
-    t7.setStyle(TableStyle([
-        ("SPAN",(0,0),(1,0)), ("SPAN",(0,1),(1,1)), ("SPAN",(0,4),(1,4)),
-        ("BACKGROUND",(0,0),(1,0),sec_bg), ("BACKGROUND",(0,5),(1,5),lbl_bg),
-        ("GRID",(0,0),(-1,-1),0.6,border_col), ("VALIGN",(0,0),(-1,-1),"MIDDLE"), ("PADDING",(0,0),(-1,-1),3.5)
-    ]))
+    prev_dof, req_dof = (fd("prev_dof_opened") == "Evet"), (fd("dof_required") == "Evet")
+    act_chunks = split_pdf_text_chunks(fd("action_activity"), max_chars=1200)
+    t7_rows = [[PM("<b>7. AKSİYON BELİRLEME ve KARAR</b>", s_sec), ""]]
+    for a_idx, a_ch in enumerate(act_chunks):
+        p_act = PM(f"<b>Faaliyet / Alınan Mühendislik Aksiyonu:</b><br/>{esc(a_ch)}", s_norm) if a_idx == 0 else P(a_ch, s_norm)
+        t7_rows.append([p_act, ""])
+    act_r_end = len(t7_rows) - 1
+    t7_rows.extend([
+        [PM(f"<b>Benzer şikâyet için önceki DÖF açıldı mı?</b> &nbsp;&nbsp; {chk(prev_dof,'Evet')} &nbsp;&nbsp; {chk(not prev_dof,'Hayır')}", s_norm), LBL("Önceki DÖF No:", fd("prev_dof_no"))],
+        [PM(f"<b>Yeni DÖF açılması gerekli mi?</b> &nbsp;&nbsp; {chk(req_dof,'Evet')} &nbsp;&nbsp; {chk(not req_dof,'Hayır')}", s_norm), LBL("Yeni DÖF No:", fd("new_dof_no"))],
+        [LBL("Hayır ise açıklaması:", fd("dof_no_reason")), ""],
+        [LBL("Onaylayan (Ad Soyad - İmza):", fd("approver")), LBL("Onay Tarihi:", fd("approval_date"))],
+    ])
+    t7_style = [
+        ("SPAN", (0, 0), (1, 0)),
+        ("SPAN", (0, act_r_end + 3), (1, act_r_end + 3)),
+        ("BACKGROUND", (0, 0), (1, 0), sec_bg),
+        ("BACKGROUND", (0, act_r_end + 4), (1, act_r_end + 4), lbl_bg),
+        ("BOX", (0, 0), (-1, -1), 0.6, border_col),
+        ("LINEBELOW", (0, 0), (-1, 0), 0.6, border_col),
+        ("GRID", (0, act_r_end + 1), (-1, -1), 0.6, border_col),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("PADDING", (0, 0), (-1, -1), 3.5),
+    ]
+    for r_i in range(1, act_r_end + 1):
+        t7_style.append(("SPAN", (0, r_i), (1, r_i)))
+    t7 = Table(t7_rows, colWidths=[112*mm, 76*mm], repeatRows=1)
+    t7.setStyle(TableStyle(t7_style))
     elements.extend([t7, Spacer(1, 2.2*mm)])
 
-    t8 = Table([
-        [PM("<b>8. KAPATMA</b>", s_sec), ""],
-        [PM(f"<b>Kapatma Yorumları:</b><br/>{esc(form_data['closure_comments'])}", s_norm), ""],
-        [LBL("Kapatan Ad Soyad:", form_data["closed_by"]), LBL("Kapatma Tarihi:", form_data["closure_date"])],
-        [LBL("Kalite Yönetim Sistemleri Müdürü (Ad Soyad - İmza):", form_data["qm_manager"]), LBL("Onay Tarihi:", form_data["qm_date"])]
-    ], colWidths=[112*mm, 76*mm])
-    t8.setStyle(TableStyle([
-        ("SPAN",(0,0),(1,0)), ("SPAN",(0,1),(1,1)),
-        ("BACKGROUND",(0,0),(1,0),sec_bg), ("BACKGROUND",(0,2),(1,3),lbl_bg),
-        ("GRID",(0,0),(-1,-1),0.6,border_col), ("VALIGN",(0,0),(-1,-1),"MIDDLE"), ("PADDING",(0,0),(-1,-1),3.5)
-    ]))
+    cl_chunks = split_pdf_text_chunks(fd("closure_comments"), max_chars=1200)
+    t8_rows = [[PM("<b>8. KAPATMA</b>", s_sec), ""]]
+    for c_idx, c_ch in enumerate(cl_chunks):
+        p_cl = PM(f"<b>Kapatma Yorumları:</b><br/>{esc(c_ch)}", s_norm) if c_idx == 0 else P(c_ch, s_norm)
+        t8_rows.append([p_cl, ""])
+    cl_r_end = len(t8_rows) - 1
+    t8_rows.extend([
+        [LBL("Kapatan Ad Soyad:", fd("closed_by")), LBL("Kapatma Tarihi:", fd("closure_date"))],
+        [LBL("Kalite Yönetim Sistemleri Müdürü (Ad Soyad - İmza):", fd("qm_manager")), LBL("Onay Tarihi:", fd("qm_date"))],
+    ])
+    t8_style = [
+        ("SPAN", (0, 0), (1, 0)),
+        ("BACKGROUND", (0, 0), (1, 0), sec_bg),
+        ("BACKGROUND", (0, cl_r_end + 1), (1, cl_r_end + 2), lbl_bg),
+        ("BOX", (0, 0), (-1, -1), 0.6, border_col),
+        ("LINEBELOW", (0, 0), (-1, 0), 0.6, border_col),
+        ("GRID", (0, cl_r_end + 1), (-1, -1), 0.6, border_col),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("PADDING", (0, 0), (-1, -1), 3.5),
+    ]
+    for r_i in range(1, cl_r_end + 1):
+        t8_style.append(("SPAN", (0, r_i), (1, r_i)))
+    t8 = Table(t8_rows, colWidths=[112*mm, 76*mm], repeatRows=1)
+    t8.setStyle(TableStyle(t8_style))
     elements.append(t8)
 
     doc.build(elements)
-    return buf.getvalue()
+    pdf_bytes = buf.getvalue()
+    buf.close()
+    return pdf_bytes
 
 
 def build_fr66_pdf(form_data: dict) -> bytes:
@@ -1159,6 +1242,16 @@ DETAIL_CSS = ("""
     .k360-frow { grid-template-columns: 28px minmax(100px, 130px) minmax(0, 1fr); }
     .k360-nlp-hl-list { max-width: 100%; }
 }
+.k360-verify-result-box {
+    background-color: #eff6ff;
+    border: 1px solid #cfe1f8;
+    border-left: 4px solid #2563eb;
+    padding: 15px 18px;
+    border-radius: 12px;
+    font-size: 14.5px;
+    color: #163256;
+    line-height: 1.6;
+}
 </style>
 """
 
@@ -1189,6 +1282,7 @@ def render_complaint_reporting_panel(
     wf = get_workflow(cid)
     s_score, p_rank, auto_prio, p_reason = sync_complaint_priority(d, preserve_priority=bool(wf))
     nlp_meta = describe_nlp_score(s_score)
+    nlp_bg, nlp_fg, nlp_bd = get_nlp_badge_colors(nlp_meta)
 
     raw_desc = str(d.get("description") or "FDA vaka metni belirtilmemiş.")
     raw_plan_db = str(d.get("action_plan") or "").strip()
@@ -1266,8 +1360,8 @@ def render_complaint_reporting_panel(
                 f'<span class="k360-rp-chip">Model: <strong>{_detail_value(curr_model)}</strong></span>'
                 f'<span class="k360-rp-chip">Doğrulama: <strong>{_detail_value(curr_validity)}</strong></span>'
                 f'<span class="k360-rp-chip">Öncelik: <strong>{_detail_value(auto_prio)} ({p_rank:.1f}/100)</strong></span>'
-                f'<span class="k360-rp-chip" style="background:{nlp_meta["bg_hex"]};border-color:{nlp_meta["border_hex"]};color:{nlp_meta["text_hex"]};">'
-                f'NLP: <strong style="color:{nlp_meta["text_hex"]};">{nlp_meta["formatted"]} ({escape(nlp_meta["label"])})</strong></span>'
+                f'<span class="k360-rp-chip" style="background:{nlp_bg};border-color:{nlp_bd};color:{nlp_fg};">'
+                f'NLP: <strong style="color:{nlp_fg};">{nlp_meta["formatted"]} ({escape(nlp_meta["label"])})</strong></span>'
                 '</div>',
                 unsafe_allow_html=True,
             )
@@ -1355,12 +1449,14 @@ def render_complaint_reporting_panel(
         "closure_date": f_closure_date, "qm_manager": f_qm_manager, "qm_date": f_qm_date,
     }
     if save_form_btn:
-        st.success("Rapor bilgileri güncellendi. Güncel PDF raporunu indirebilirsiniz.")
+        st.success("Rapor bilgileri güncellendi. Güncel PDF raporunu tüm cihazlardan indirebilirsiniz.")
     try:
         pdf_bytes = build_fr66_pdf(form_payload)
-        pdf_filename = f"Rapor_{c_no_str}.pdf"
+        st.session_state[f"fr66_pdf_mem_{key_prefix}_{cid}"] = pdf_bytes
+        pdf_filename = sanitize_pdf_filename(c_no_str, prefix="Rapor")
+        dl_label = f"📄 PDF Raporu İndir ({pdf_filename})"
         top_pdf_slot.download_button(
-            f"PDF Raporu İndir ({c_no_str}.pdf)",
+            dl_label,
             data=pdf_bytes,
             file_name=pdf_filename,
             mime="application/pdf",
@@ -1370,15 +1466,20 @@ def render_complaint_reporting_panel(
         )
         with st.container(key=f"sd_rp_bot_dl_{key_prefix}_{cid}"):
             st.download_button(
-                f"PDF Raporu İndir ({c_no_str}.pdf)",
+                dl_label,
                 data=pdf_bytes,
                 file_name=pdf_filename,
                 mime="application/pdf",
                 type="primary",
+                use_container_width=True,
                 key=f"btn_dl_pdf_bot_{key_prefix}_{cid}",
             )
-    except Exception as e:
-        st.error(f"PDF hatası: {e}")
+    except Exception:
+        get_pdf_logger().exception("FR-66 PDF raporu oluşturulurken hata oluştu (complaint_id=%s, complaint_no=%s)", cid, c_no_str)
+        st.error(
+            "PDF raporu şu anda oluşturulamadı. Lütfen rapor alanlarını kontrol edip tekrar deneyin. "
+            "Sorun devam ederse sistem yöneticisiyle iletişime geçin."
+        )
 
 
 def render(user):
@@ -1566,6 +1667,10 @@ def render(user):
         svg_mesh = '<svg class="k360-nlp-mesh" width="125" height="110" viewBox="0 0 140 120" fill="none"><g stroke="#4f46e5" stroke-width="1"><line x1="25" y1="85" x2="60" y2="45"/><line x1="60" y1="45" x2="105" y2="30"/><line x1="60" y1="45" x2="95" y2="75"/><line x1="25" y1="85" x2="70" y2="98"/><line x1="70" y1="98" x2="95" y2="75"/><line x1="95" y1="75" x2="128" y2="55"/><line x1="105" y1="30" x2="128" y2="55"/><line x1="70" y1="98" x2="122" y2="95"/><line x1="95" y1="75" x2="122" y2="95"/></g><g fill="#3b82f6"><circle cx="25" cy="85" r="3.5"/><circle cx="60" cy="45" r="4.5"/><circle cx="105" cy="30" r="4"/><circle cx="95" cy="75" r="4.5"/><circle cx="70" cy="98" r="3.5"/><circle cx="128" cy="55" r="3.5"/><circle cx="122" cy="95" r="4"/></g></svg>'
 
         nlp_meta = describe_nlp_score(s_score)
+        nlp_bg, nlp_fg, nlp_bd = get_nlp_badge_colors(nlp_meta)
+        ring_track_hex = "#344354" if is_dark_mode() else "#e2e8f0"
+        ring_val_hex = "#F1F5F9" if is_dark_mode() else "#0f172a"
+        ring_sub_hex = "#A8B5C5" if is_dark_mode() else "#64748b"
         raw_reason_str = str(p_reason or "Standart teknik bildirim").strip()
         reason_disp = (raw_reason_str[:1].upper() + raw_reason_str[1:]) if raw_reason_str else "Standart teknik bildirim"
         p_delta = nlp_meta["priority_delta"]
@@ -1627,10 +1732,10 @@ def render(user):
             '<div class="k360-ring-wrap">'
             f'<svg width="88" height="88" viewBox="0 0 92 92" aria-label="Öncelik skoru">'
             '<defs><linearGradient id="k360RingGrad" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#1d63dc"/><stop offset="100%" stop-color="#38bdf8"/></linearGradient></defs>'
-            '<circle cx="46" cy="46" r="36" fill="none" stroke="#e2e8f0" stroke-width="7.5"/>'
+            f'<circle cx="46" cy="46" r="36" fill="none" stroke="{ring_track_hex}" stroke-width="7.5"/>'
             f'<circle cx="46" cy="46" r="36" fill="none" stroke="url(#k360RingGrad)" stroke-width="7.5" stroke-linecap="round" stroke-dasharray="{ring_dash} {ring_circumference}" transform="rotate(-90 46 46)"/>'
-            f'<text x="46" y="45" text-anchor="middle" font-size="15.5" font-weight="800" fill="#0f172a">{p_rank:.1f}</text>'
-            '<text x="46" y="59" text-anchor="middle" font-size="9.5" font-weight="600" fill="#64748b">/ 100</text>'
+            f'<text x="46" y="45" text-anchor="middle" font-size="15.5" font-weight="800" fill="{ring_val_hex}">{p_rank:.1f}</text>'
+            f'<text x="46" y="59" text-anchor="middle" font-size="9.5" font-weight="600" fill="{ring_sub_hex}">/ 100</text>'
             '</svg>'
             f'<div><div class="k360-ring-meta-lbl">Öncelik Skoru</div><div class="k360-ring-meta-val">{p_rank:.1f} <span>/ 100</span></div></div>'
             '</div></div>'
@@ -1638,8 +1743,8 @@ def render(user):
             '<div class="k360-nlp-panel">'
             '<div class="k360-nlp-top-row">'
             '<div class="k360-nlp-main-left">'
-            f'<span class="k360-nlp-score-badge" style="background:{nlp_meta["bg_hex"]};color:{nlp_meta["text_hex"]};border:1px solid {nlp_meta["border_hex"]};">✦ NLP {nlp_meta["formatted"]}</span>'
-            f'<span class="k360-nlp-scale-tag" style="background:{nlp_meta["bg_hex"]};color:{nlp_meta["text_hex"]};border:1px solid {nlp_meta["border_hex"]};">{escape(nlp_meta["label"])}</span>'
+            f'<span class="k360-nlp-score-badge" style="background:{nlp_bg};color:{nlp_fg};border:1px solid {nlp_bd};">✦ NLP {nlp_meta["formatted"]}</span>'
+            f'<span class="k360-nlp-scale-tag" style="background:{nlp_bg};color:{nlp_fg};border:1px solid {nlp_bd};">{escape(nlp_meta["label"])}</span>'
             f'<span class="k360-nlp-reason-txt">• {_detail_value(reason_disp)}</span>'
             '</div>'
             f'<div class="k360-nlp-src-wrap"><span class="k360-nlp-source-pill">Şikâyet metninden</span>{nlp_tip_html}</div>'
@@ -1710,8 +1815,8 @@ def render(user):
             '<div class="k360-ncard-scale-box">'
             '<div class="k360-nlp-top-row">'
             '<div class="k360-nlp-main-left">'
-            f'<span class="k360-nlp-score-badge" style="background:{nlp_meta["bg_hex"]};color:{nlp_meta["text_hex"]};border:1px solid {nlp_meta["border_hex"]};">✦ NLP {nlp_meta["formatted"]}</span>'
-            f'<span class="k360-nlp-scale-tag" style="background:{nlp_meta["bg_hex"]};color:{nlp_meta["text_hex"]};border:1px solid {nlp_meta["border_hex"]};">{escape(nlp_meta["label"])}</span>'
+            f'<span class="k360-nlp-score-badge" style="background:{nlp_bg};color:{nlp_fg};border:1px solid {nlp_bd};">✦ NLP {nlp_meta["formatted"]}</span>'
+            f'<span class="k360-nlp-scale-tag" style="background:{nlp_bg};color:{nlp_fg};border:1px solid {nlp_bd};">{escape(nlp_meta["label"])}</span>'
             f'<span class="k360-nlp-reason-txt">• {_detail_value(reason_disp)}</span>'
             '</div>'
             f'<div class="k360-nlp-src-wrap"><span class="k360-nlp-source-pill">Şikâyet metninden</span>{nlp_tip_html}</div>'
@@ -1859,7 +1964,8 @@ def render(user):
                     for _, a_row in act_df.iterrows():
                         aid = int(a_row["id"])
                         ac1, ac2, ac3 = st.columns([3.0, 1.3, 1.0])
-                        ac1.markdown(f"**#{aid} — {escape(str(a_row['title']))}**  \n<span style='font-size:12px;color:#64748b;'>Sorumlu: {escape(str(a_row['assignee']))} · Termin: {escape(str(a_row['due_date']))}</span>", unsafe_allow_html=True)
+                        act_sub_col = "#A8B5C5" if is_dark_mode() else "#64748b"
+                        ac1.markdown(f"**#{aid} — {escape(str(a_row['title']))}**  \n<span style='font-size:12px;color:{act_sub_col};'>Sorumlu: {escape(str(a_row['assignee']))} · Termin: {escape(str(a_row['due_date']))}</span>", unsafe_allow_html=True)
                         act_statuses = ["Planlandı", "Devam Ediyor", "Tamamlandı", "İptal"]
                         curr_as = str(a_row.get("status") or "Planlandı")
                         if curr_as not in act_statuses:
@@ -1935,7 +2041,7 @@ def render(user):
                 st.divider()
                 if st.session_state.get(f"cmp_analysis_method_{cid}"):
                     st.caption(re.sub(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]", "", st.session_state[f"cmp_analysis_method_{cid}"]).strip())
-                st.markdown(f'<div style="background-color:#eff6ff;border:1px solid #cfe1f8;border-left:4px solid #2563eb;padding:15px 18px;border-radius:12px;font-size:14.5px;color:#163256;line-height:1.6;">{st.session_state[f"cmp_analysis_{cid}"]}</div>', unsafe_allow_html=True)
+                st.markdown(f'<div class="k360-verify-result-box">{st.session_state[f"cmp_analysis_{cid}"]}</div>', unsafe_allow_html=True)
 
     # =========================================================================
     # SEKME 3: İLETİŞİM TAKİBİ
@@ -2281,30 +2387,104 @@ def render(user):
                 )
                 st.markdown(kpi_strip_html, unsafe_allow_html=True)
 
+                # --- GERÇEK VERİYE DAYALI KARAR DESTEK METRİKLERİ ---
+                pending_count = max(0, pool_len - confirmed_count - unconfirmed_count)
+                high_risk_cnt = int(similar_pool["priority"].isin(["Kritik", "Yüksek"]).sum()) if "priority" in similar_pool.columns else 0
+
+                if pd.notna(max_db_dt):
+                    prev_90_mask = (sim_dates < (max_db_dt - pd.Timedelta(days=90))) & (sim_dates >= (max_db_dt - pd.Timedelta(days=180)))
+                    prev_90_cnt = int(prev_90_mask.sum())
+                else:
+                    prev_90_cnt = 0
+
+                if prev_90_cnt > 0:
+                    delta_90 = recent_90_cnt - prev_90_cnt
+                    pct_90 = (delta_90 / prev_90_cnt) * 100.0
+                    if delta_90 > 0:
+                        trend_note = f"bir önceki 90 güne ({prev_90_cnt} kayıt) göre <b>%{abs(pct_90):.0f} artış</b> var"
+                    elif delta_90 < 0:
+                        trend_note = f"bir önceki 90 güne ({prev_90_cnt} kayıt) göre <b>%{abs(pct_90):.0f} azalış</b> var"
+                    else:
+                        trend_note = f"bir önceki 90 günle ({prev_90_cnt} kayıt) <b>aynı seviyede</b> seyrediyor"
+                else:
+                    trend_note = "önceki 90 günlük dönemde kayıt bulunmuyor"
+
+                top_part_cnt = int((similar_pool["Hasarlı_Alt_Bileşen"] == top_part).sum()) if not similar_pool.empty else 0
+                top_part_pct = (top_part_cnt / pool_len * 100.0) if pool_len > 0 else 0.0
+
+                if "Kök Neden Durumu" in similar_pool.columns:
+                    unknown_rc_cnt = int(similar_pool["Kök Neden Durumu"].isin(["Üretici nedeni belirleyememiş", "Neden açıklaması bulunmuyor"]).sum())
+                else:
+                    unknown_rc_cnt = 0
+                unknown_rc_pct = (unknown_rc_cnt / pool_len * 100.0) if pool_len > 0 else 0.0
+
+                extra_counter = {}
+                if "Ek Bulgular" in similar_pool.columns:
+                    for ex_str in similar_pool["Ek Bulgular"].fillna("").astype(str):
+                        for piece in ex_str.split(";"):
+                            p_clean = piece.strip()
+                            if p_clean and p_clean != "Yok":
+                                extra_counter[p_clean] = extra_counter.get(p_clean, 0) + 1
+                top_extra_item = max(extra_counter.items(), key=lambda kv: kv[1]) if extra_counter else None
+
+                if top_action == "Laboratuvar Arıza Tespiti":
+                    action_plain = "üretici incelemesiyle arıza doğrulandı (onarım/değişim detayı raporda belirtilmemiş)"
+                else:
+                    action_plain = f"en sık uygulanan işlem <b>{_detail_value(top_action)}</b>"
+
+                extra_text = (
+                    f" En sık eşlik eden ikincil bulgu: <b>{_detail_value(top_extra_item[0])}</b> ({top_extra_item[1]} kayıt)."
+                    if top_extra_item else ""
+                )
+
+                # Arıza türüne özel somut mühendislik önerisi
+                fault_key = f"{curr_group} {curr_cause} {top_part}".lower()
+                if "rulman" in fault_key or "bearing" in fault_key:
+                    concrete_step = "rulman tedarikçi partisi, yataklama sıkı geçme toleransı ve otoklav sonrası korozyon/yağlama dayanımı kontrol edilmeli"
+                elif "ısın" in fault_key or "termal" in fault_key or "yanma" in fault_key:
+                    concrete_step = "yüksek devir sürtünme testi, iç yağlama durumu ve soğutma/termal kesici eşikleri doğrulanmalı"
+                elif "pens" in fault_key or "kilit" in fault_key or "uç" in fault_key or "collet" in fault_key:
+                    concrete_step = "pens (collet) yay tansiyonu, tutma torku ve kesici uç yuva toleransları ölçülmeli"
+                elif "elektrik" in fault_key or "kablo" in fault_key or "izolasyon" in fault_key or "sargı" in fault_key:
+                    concrete_step = "kablo-konnektör lehim/temas noktaları ve yüksek gerilim kaçak akım (HiPot) test kayıtları denetlenmeli"
+                elif "korozyon" in fault_key or "pas" in fault_key or "sızdırmaz" in fault_key:
+                    concrete_step = "O-ring/conta sızdırmazlık parçaları ile hastane sterilizasyon/yıkama kimyasalı uyumu incelenmeli"
+                elif "eğil" in fault_key or "kırıl" in fault_key or "gövde" in fault_key or "tolerans" in fault_key:
+                    concrete_step = "ilgili üretim partisinin malzeme sertlik sertifikası, CNC işleme ölçüleri ve saha yüklenme koşulları gözden geçirilmeli"
+                else:
+                    concrete_step = "iade edilen cihazlarda fiziksel demontaj incelemesi yapılıp son kalite kontrol test adımları sıkılaştırılmalı"
+
                 if capa_needed:
-                    capa_msg = (
-                        f'<b>DÖF (CAPA) Karar Önerisi:</b> <b>{_detail_value(curr_model)}</b> modelinde <b>{_detail_value(curr_cause)}</b> '
-                        f'alt arızası <b>{exact_cnt} kez</b> tekrarlanmış ve <b>%{exact_conf_pct:.1f}</b> oranında doğrulanmıştır. '
-                        'Tedarikçi lot ve montaj tolerans kontrolü için DÖF açılması önerilir.'
+                    dof_decision_html = (
+                        f'<b>DÖF Önerisi (Gerekli):</b> <b>{_detail_value(curr_model)}</b> modelinde <b>{_detail_value(curr_cause)}</b> '
+                        f'sorunu <b>{exact_cnt} kez</b> tekrarlandı ve <b>%{exact_conf_pct:.1f}</b> oranında doğrulandı '
+                        f'(eşik: ≥10 vaka ve ≥%50 doğrulama). '
+                        f'<b>Öneri:</b> DÖF açılarak {concrete_step}.'
                     )
                 else:
-                    capa_msg = (
-                        f'<b>Süreç &amp; Risk Durumu:</b> Tam eşleşen vaka sayısı (<b>{exact_cnt}</b>) ve doğrulama oranı '
-                        f'(<b>%{exact_conf_pct:.1f}</b>) kronik DÖF eşiğinin altındadır; standart teknik servis inceleme prosedürü uygulanabilir.'
+                    dof_decision_html = (
+                        f'<b>DÖF Önerisi (Gerekli Değil):</b> Aynı model ve arızada <b>{exact_cnt} vaka</b> '
+                        f'(<b>%{exact_conf_pct:.1f}</b> doğrulama) bulunuyor; bu değer kronik DÖF eşiğinin (≥10 vaka, ≥%50) altında. '
+                        f'<b>Öneri:</b> Standart servis incelemesiyle takip edilmeli; tekrar artarsa {concrete_step}.'
                     )
+
+                rc_gap_note = (
+                    f" Kayıtların <b>%{unknown_rc_pct:.0f}</b>'inde ({unknown_rc_cnt} kayıt) kesin kök neden henüz belirtilmemiş."
+                    if unknown_rc_cnt > 0 else ""
+                )
 
                 decision_html = (
                     '<section class="k360-sim-decision-card">'
                     '<div class="k360-sim-dec-hdr">'
                     f'<div class="k360-ecard-hdr-l"><span class="k360-sim-dec-ic">{ic_brain}</span>'
-                    f'<div><h3 class="k360-sim-dec-t">Kalite Mühendisi Karar Destek Özeti</h3><p class="k360-sim-dec-s">Aktif kapsam: {_detail_value(scope_label)}</p></div></div>'
-                    f'<span class="k360-sim-dec-badge">✦ {f"{pool_len:,}".replace(",", ".")} Vaka Analiz Edildi</span>'
+                    f'<div><h3 class="k360-sim-dec-t">Kalite Mühendisi Karar Destek Özeti</h3><p class="k360-sim-dec-s">İncelenen kapsam: {_detail_value(scope_label)}</p></div></div>'
+                    f'<span class="k360-sim-dec-badge">✦ {f"{pool_len:,}".replace(",", ".")} Vaka İncelendi</span>'
                     '</div>'
                     '<div class="k360-sim-decision-body">'
-                    f'<div class="k360-sim-insight-item"><div><b>Doğrulama Eğilimi:</b> İncelenen {f"{pool_len:,}".replace(",", ".")} benzer kaydın <b>%{confirmed_ratio:.1f}</b> kadarı üretici laboratuvar incelemesinde teknik arıza olarak doğrulanmıştır.</div></div>'
-                    f'<div class="k360-sim-insight-item"><div><b>Bileşen &amp; İşlem Odağı:</b> Vakaların merkezinde <b>{_detail_value(top_part)}</b> yer almakta olup en yaygın teknik süreç <b>{_detail_value(top_action)}</b> olarak kaydedilmiştir.</div></div>'
-                    f'<div class="k360-sim-insight-item"><div><b>Benzerlik ve Bildirim Yoğunluğu:</b> Ortalama benzerlik skoru <b>%{avg_sim:.0f}</b>. Son 90 günlük dönemde <b>{recent_90_cnt} benzer bildirim</b> kaydedilmiştir.</div></div>'
-                    f'<div class="k360-sim-insight-item"><div>{capa_msg}</div></div>'
+                    f'<div class="k360-sim-insight-item"><div><b>Arıza Doğrulama Durumu:</b> {f"{pool_len:,}".replace(",", ".")} benzer kaydın <b>{f"{confirmed_count:,}".replace(",", ".")}</b>\'inde (<b>%{confirmed_ratio:.1f}</b>) arıza teknik incelemeyle doğrulandı; <b>{unconfirmed_count}</b> kayıtta kusur bulunmadı{f", <b>{pending_count}</b> kayıt incelemede" if pending_count else ""}.{rc_gap_note}</div></div>'
+                    f'<div class="k360-sim-insight-item"><div><b>Sorunun Merkezi:</b> Vakaların <b>%{top_part_pct:.0f}</b>\'i ({top_part_cnt} kayıt) <b>{_detail_value(top_part)}</b> parçasında yoğunlaşıyor; {action_plain}.{extra_text}</div></div>'
+                    f'<div class="k360-sim-insight-item"><div><b>Güncel Gidişat ve Risk:</b> Son 90 günde <b>{recent_90_cnt} yeni bildirim</b> geldi ({trend_note}). Bu grupta <b>{high_risk_cnt} adet</b> Kritik/Yüksek öncelikli vaka bulunuyor (ortalama eşleşme <b>%{avg_sim:.0f}</b>).</div></div>'
+                    f'<div class="k360-sim-insight-item"><div>{dof_decision_html}</div></div>'
                     '</div></section>'
                 )
                 st.markdown(decision_html, unsafe_allow_html=True)
@@ -2503,12 +2683,12 @@ def render(user):
                             '<span><mark class="k360-hl-shared">Ortak teknik terim</mark></span>'
                             '<span><mark class="k360-hl-unique">Vakaya özgü farklı ifade</mark></span>'
                             '</div>'
-                            '<div class="k360-sim-chart-s" style="font-weight:700;color:#183458;margin-bottom:5px;">1. Müşteri Şikâyeti / Olay Metni Kıyaslaması</div>'
+                            '<div class="k360-sim-chart-t" style="font-size:0.82rem;margin-bottom:5px;">1. Müşteri Şikâyeti / Olay Metni Kıyaslaması</div>'
                             '<div class="k360-diff-text-grid">'
                             f'<div class="k360-diff-text-col"><div class="k360-diff-col-hdr">Mevcut Kayıt · {_detail_value(d.get("complaint_no"))}</div><div class="k360-diff-prose">{curr_desc_hl}</div></div>'
                             f'<div class="k360-diff-text-col cand"><div class="k360-diff-col-hdr">Seçilen Benzer · {_detail_value(cand.get("complaint_no"))}</div><div class="k360-diff-prose">{cand_desc_hl}</div></div>'
                             '</div>'
-                            '<div class="k360-sim-chart-s" style="font-weight:700;color:#183458;margin-bottom:5px;">2. Üretici İncelemesi / Teknik Bulgu Raporu Kıyaslaması</div>'
+                            '<div class="k360-sim-chart-t" style="font-size:0.82rem;margin-bottom:5px;">2. Üretici İncelemesi / Teknik Bulgu Raporu Kıyaslaması</div>'
                             '<div class="k360-diff-text-grid" style="margin-bottom:2px;">'
                             f'<div class="k360-diff-text-col"><div class="k360-diff-col-hdr">Mevcut Rapor · {_detail_value(d.get("complaint_no"))}</div><div class="k360-diff-prose">{curr_plan_hl}</div></div>'
                             f'<div class="k360-diff-text-col cand"><div class="k360-diff-col-hdr">Seçilen Rapor · {_detail_value(cand.get("complaint_no"))}</div><div class="k360-diff-prose">{cand_plan_hl}</div></div>'
@@ -2584,7 +2764,7 @@ def render(user):
                                 xaxis=dict(title="", showgrid=False, tickfont=dict(size=11, color="#5b7290")),
                                 yaxis=dict(title="Vaka", gridcolor="#eef3f9", tickfont=dict(size=11, color="#5b7290")),
                             )
-                            st.plotly_chart(fig_trend, use_container_width=True)
+                            st.plotly_chart(apply_plotly_theme(fig_trend), use_container_width=True)
                         else:
                             st.caption("Tarih bilgisi yeterli değil.")
 
@@ -2610,7 +2790,7 @@ def render(user):
                             annotations=[dict(text=f"<b>{pool_len}</b><br>Vaka", x=0.5, y=0.5, font_size=13, showarrow=False, font_color="#183458")],
                             legend=dict(orientation="h", y=-0.12, x=0.5, xanchor="center", font=dict(size=11, color="#4e6585")),
                         )
-                        st.plotly_chart(fig_val, use_container_width=True)
+                        st.plotly_chart(apply_plotly_theme(fig_val), use_container_width=True)
 
                 ch_row2_l, ch_row2_r = st.columns(2)
                 with ch_row2_l:
@@ -2630,7 +2810,7 @@ def render(user):
                             xaxis=dict(title="", gridcolor="#eef3f9", tickfont=dict(size=11, color="#5b7290")),
                             yaxis=dict(title="", tickfont=dict(size=11.5, color="#183458")),
                         )
-                        st.plotly_chart(fig_actions, use_container_width=True)
+                        st.plotly_chart(apply_plotly_theme(fig_actions), use_container_width=True)
 
                 with ch_row2_r:
                     with st.container(key="sd_card_ch4"):
@@ -2649,7 +2829,7 @@ def render(user):
                             xaxis=dict(title="", gridcolor="#eef3f9", tickfont=dict(size=11, color="#5b7290")),
                             yaxis=dict(title="", tickfont=dict(size=11.5, color="#183458")),
                         )
-                        st.plotly_chart(fig_parts, use_container_width=True)
+                        st.plotly_chart(apply_plotly_theme(fig_parts), use_container_width=True)
             else:
                 st.info("Seçilen kapsamda eşleşen geçmiş şikâyet kaydı bulunamadı. Üstteki kapsam seçeneklerinden daha geniş bir havuza geçebilirsiniz.")
         else:
